@@ -3,12 +3,14 @@
 #include <linux/ceph/ceph_debug.h>
 
 #include <linux/module.h>
+#include <linux/bsearch.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/uaccess.h>
 #ifdef CONFIG_BLOCK
 #include <linux/bio.h>
@@ -454,11 +456,14 @@ static void target_copy(struct ceph_osd_request_target *dest,
 	dest->sort_bitwise = src->sort_bitwise;
 	dest->recovery_deletes = src->recovery_deletes;
 	dest->ec_optimizations = src->ec_optimizations;
+	dest->pg_migrating = src->pg_migrating;
+	dest->pool_pgs_migrating = src->pool_pgs_migrating;
 	dest->peering_crush = src->peering_crush; /* struct */
 
 	dest->flags = src->flags;
 	dest->used_replica = src->used_replica;
 	dest->paused = src->paused;
+	dest->ask_pool = src->ask_pool;
 
 	dest->epoch = src->epoch;
 	dest->last_force_resend = src->last_force_resend;
@@ -1634,6 +1639,124 @@ enum calc_target_result {
 	CALC_TARGET_POOL_DNE,
 };
 
+static int cmp_u32(const void *a, const void *b)
+{
+	return cmp_int(*(const u32 *)a, *(const u32 *)b);
+}
+
+static bool is_pg_migrating(const struct ceph_pg_pool_info *pi, u32 seed)
+{
+	return bsearch(&seed, pi->migrating_pgs, pi->num_migrating_pgs,
+		       sizeof(seed), cmp_u32);
+}
+
+/* a PG of a migration source that has finished migrating */
+static bool has_pg_migrated(const struct ceph_pg_pool_info *pi, u32 seed)
+{
+	return pi->migration_target >= 0 && seed >= pi->lowest_migrated_pg &&
+	       !is_pg_migrating(pi, seed);
+}
+
+/*
+ * While its pool takes part in a pool migration, send @t to the pool
+ * that holds the object, as Objecter does.  The tip of a migration chain
+ * carries the pool's name, so go back to the chain's root first, then to
+ * the latest source, and on to the target once the object's PG has
+ * migrated.  Ops for a pool flagged EIO on the way are sent to it, for its
+ * OSDs to fail them.
+ *
+ * @force_resend: the pool has @t sent again in this epoch, as the monitors
+ * make it do each time a migration changes where requests go: send it to
+ * the source although its PG has migrated, as Objecter does.
+ *
+ * ->ask_pool: @t is a write that was last sent to a pool that is a
+ * source by now, and that pool has not redirected it since.  It may have
+ * applied the write, with the reply lost or still to come, and only it
+ * knows: an object that was deleted, for one, took no record of its
+ * requests to the target.  So the write goes back to that very pool, to be
+ * answered from the log there or redirected.  The force resend epoch alone
+ * is not enough: the client may see it only together with later ones, and
+ * by then the pool can be an older stub of the chain than the latest
+ * source.  Later writes to the object go to that pool too meanwhile, see
+ * follow_earlier_write().
+ */
+static int calc_migration_target(struct ceph_osd_client *osdc,
+				 struct ceph_osd_request_target *t,
+				 struct ceph_pg_pool_info **ppi,
+				 bool force_resend)
+{
+	struct ceph_osdmap *map = osdc->osdmap;
+	struct ceph_pg_pool_info *pi = *ppi;
+	struct ceph_pg_pool_info *tpi;
+	struct ceph_pg raw_pgid, pgid;
+	bool migrated;
+
+	if (pi->migration_root >= 0) {
+		pi = ceph_pg_pool_by_id(map, pi->migration_root);
+		if (!pi)
+			return -ENOENT;
+	}
+	if (pi->migration_target < 0)
+		goto out;
+
+	tpi = ceph_pg_pool_by_id(map, pi->migration_target);
+	if (!tpi)
+		return -ENOENT;
+
+	if (t->ask_pool && !(tpi->flags & CEPH_POOL_FLAG_EIO)) {
+		struct ceph_pg_pool_info *last_pi =
+			ceph_pg_pool_by_id(map, t->ask_pool);
+
+		if (last_pi && last_pi->migration_target >= 0) {
+			pi = last_pi;
+			goto out;
+		}
+	}
+
+	if (tpi->flags & CEPH_POOL_FLAG_EIO) {
+		migrated = true;	/* failing all ops */
+	} else if (tpi->migration_src < 0) {
+		migrated = !force_resend;	/* finished */
+	} else {
+		if (tpi->migration_src != pi->id) {
+			/* cascaded migration: start from the latest source */
+			pi = ceph_pg_pool_by_id(map, tpi->migration_src);
+			if (!pi)
+				return -ENOENT;
+			if (pi->flags & CEPH_POOL_FLAG_EIO)
+				goto out;
+		}
+
+		t->target_oloc.pool = pi->id;
+		__ceph_object_locator_to_pg(pi, &t->target_oid,
+					    &t->target_oloc, &raw_pgid);
+		pgid.pool = raw_pgid.pool;
+		pgid.seed = ceph_stable_mod(raw_pgid.seed, pi->pg_num,
+					    pi->pg_num_mask);
+		migrated = has_pg_migrated(pi, pgid.seed) && !force_resend;
+	}
+	if (migrated)
+		pi = tpi;
+
+out:
+	t->target_oloc.pool = pi->id;
+	*ppi = pi;
+	return 0;
+}
+
+/* The pool @t was last targeted at is the source of a pool migration now. */
+static bool sent_to_migration_source(struct ceph_osd_client *osdc,
+				     const struct ceph_osd_request_target *t)
+{
+	struct ceph_pg_pool_info *pi;
+
+	if (!t->pg_num)
+		return false;	/* not targeted yet */
+
+	pi = ceph_pg_pool_by_id(osdc->osdmap, t->pgid.pool);
+	return pi && pi->migration_target >= 0;
+}
+
 static bool target_force_resend(struct ceph_osd_client *osdc,
 				struct ceph_osd_request_target *t,
 				const struct ceph_pg_pool_info *pi)
@@ -1660,14 +1783,16 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 	bool is_read = t->flags & CEPH_OSD_FLAG_READ;
 	bool is_write = t->flags & CEPH_OSD_FLAG_WRITE;
 	bool force_resend = false;
+	s64 checked_pool;
 	bool unpaused = false;
 	bool legacy_change = false;
 	bool split_or_merge = false;
 	bool sort_bitwise = ceph_osdmap_flag(osdc, CEPH_OSDMAP_SORTBITWISE);
 	bool recovery_deletes = ceph_osdmap_flag(osdc,
 						 CEPH_OSDMAP_RECOVERY_DELETES);
-	bool ec_optimizations;
+	bool ec_optimizations, pg_migrating, pool_pgs_migrating;
 	enum calc_target_result ct_res;
+	u32 last_epoch = t->epoch;
 
 	t->epoch = osdc->osdmap->epoch;
 	pi = ceph_pg_pool_by_id(osdc->osdmap, t->base_oloc.pool);
@@ -1710,10 +1835,45 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 		t->flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
 			      CEPH_OSD_FLAG_LOCALIZE_READS);
 
+	checked_pool = t->target_oloc.pool;
+	/*
+	 * Only for a new osdmap: in the same epoch, @t is here because the
+	 * source has redirected it.  A linger request (@any_change) follows
+	 * the migration, it has nothing to ask.
+	 */
+	if (is_write && !any_change && last_epoch < t->epoch &&
+	    sent_to_migration_source(osdc, t)) {
+		t->ask_pool = t->pgid.pool;
+		osdc->asks_source = true;
+	}
+	if (calc_migration_target(osdc, t, &pi, force_resend)) {
+		t->osd = CEPH_HOMELESS_OSD;
+		ct_res = CALC_TARGET_POOL_DNE;
+		goto out;
+	}
+	/*
+	 * In its force resend epoch @t goes to the source although its PG
+	 * may have migrated: later writes must know at once.
+	 */
+	if (force_resend && is_write && !any_change && !t->ask_pool &&
+	    pi->migration_target >= 0) {
+		t->ask_pool = pi->id;
+		osdc->asks_source = true;
+	}
+	/* PG merges in the pool a migration sends it to */
+	if (t->target_oloc.pool != checked_pool &&
+	    target_force_resend(osdc, t, pi))
+		force_resend = true;
+
 	__ceph_object_locator_to_pg(pi, &t->target_oid, &t->target_oloc, &pgid);
 	last_pgid.pool = pgid.pool;
 	last_pgid.seed = ceph_stable_mod(pgid.seed, t->pg_num, t->pg_num_mask);
 	ec_optimizations = pi->flags & CEPH_POOL_FLAG_EC_OPTIMIZATIONS;
+	/* the object's PG in this map: last_pgid is PG 0 at first */
+	pg_migrating = is_pg_migrating(pi, ceph_stable_mod(pgid.seed,
+							   pi->pg_num,
+							   pi->pg_num_mask));
+	pool_pgs_migrating = pi->num_migrating_pgs;
 
 	ceph_pg_to_up_acting_osds(osdc->osdmap, pi, &pgid, &up, &acting);
 	/* an OSD drops a read that it got as a replica in an earlier interval */
@@ -1734,6 +1894,10 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 				 recovery_deletes,
 				 t->ec_optimizations,
 				 ec_optimizations,
+				 t->pg_migrating,
+				 pg_migrating,
+				 t->pool_pgs_migrating,
+				 pool_pgs_migrating,
 				 &t->peering_crush,
 				 &pi->peering_crush,
 				 &last_pgid))
@@ -1770,6 +1934,8 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 		t->sort_bitwise = sort_bitwise;
 		t->recovery_deletes = recovery_deletes;
 		t->ec_optimizations = ec_optimizations;
+		t->pg_migrating = pg_migrating;
+		t->pool_pgs_migrating = pool_pgs_migrating;
 		t->peering_crush = pi->peering_crush; /* struct */
 
 		if ((t->flags & (CEPH_OSD_FLAG_BALANCE_READS |
@@ -2501,6 +2667,65 @@ static bool sparse_read_overflows(struct ceph_osd_request *req)
 	return false;
 }
 
+/* The pool at the end of the migration chain that @pool_id is in. */
+static s64 migration_tip(struct ceph_osdmap *map, s64 pool_id)
+{
+	struct ceph_pg_pool_info *pi;
+
+	/* a target is newer than its source, so its id is higher */
+	while ((pi = ceph_pg_pool_by_id(map, pool_id)) &&
+	       pi->migration_target > pool_id)
+		pool_id = pi->migration_target;
+	return pool_id;
+}
+
+static s64 osd_asks_pool(struct ceph_osd *osd,
+			 const struct ceph_osd_request_target *t, s64 tip)
+{
+	struct ceph_osdmap *map = osd->o_osdc->osdmap;
+	s64 pool = 0;
+	struct rb_node *n;
+
+	mutex_lock(&osd->lock);
+	for (n = rb_last(&osd->o_requests); n; n = rb_prev(n)) {
+		const struct ceph_osd_request_target *ot =
+			&rb_entry(n, struct ceph_osd_request, r_node)->r_t;
+
+		if (ot->ask_pool &&
+		    !strcmp(ot->base_oid.name, t->base_oid.name) &&
+		    ot->base_oloc.pool_ns == t->base_oloc.pool_ns &&
+		    migration_tip(map, ot->ask_pool) == tip) {
+			pool = ot->ask_pool;
+			break;
+		}
+	}
+	mutex_unlock(&osd->lock);
+	return pool;
+}
+
+/*
+ * While an earlier write to the object asks the source of a pool migration
+ * (->ask_pool), a new one must not go to the target ahead of it.  Have it
+ * follow: the source redirects them in the order they were sent.
+ */
+static void follow_earlier_write(struct ceph_osd_client *osdc,
+				 struct ceph_osd_request_target *t)
+{
+	struct rb_node *n;
+	s64 tip;
+
+	if (!osdc->asks_source || t->ask_pool ||
+	    !(t->flags & CEPH_OSD_FLAG_WRITE))
+		return;
+
+	tip = migration_tip(osdc->osdmap, t->base_oloc.pool);
+	for (n = rb_first(&osdc->osds); n && !t->ask_pool; n = rb_next(n))
+		t->ask_pool = osd_asks_pool(rb_entry(n, struct ceph_osd,
+						     o_node), t, tip);
+	if (!t->ask_pool)
+		t->ask_pool = osd_asks_pool(&osdc->homeless_osd, t, tip);
+}
+
 static void __submit_request(struct ceph_osd_request *req, bool wrlocked)
 {
 	struct ceph_osd_client *osdc = req->r_osdc;
@@ -2514,6 +2739,8 @@ static void __submit_request(struct ceph_osd_request *req, bool wrlocked)
 	dout("%s req %p wrlocked %d\n", __func__, req, wrlocked);
 
 again:
+	if (!req->r_tid)
+		follow_earlier_write(osdc, &req->r_t);
 	ct_res = calc_target(osdc, &req->r_t, false);
 	if (ct_res == CALC_TARGET_POOL_DNE && !wrlocked)
 		goto promote;
@@ -3248,14 +3475,11 @@ out:
 	linger_put(lreq);
 }
 
-/*
- * Returns whether a write to the object of @t is waiting on @osd.  It keeps
- * its tid when it is sent, and OSDs expect the writes of a client to an
- * object in the order of their tids.
- */
-static bool has_paused_write(struct ceph_osd *osd,
-			     const struct ceph_osd_request_target *t)
+static bool osd_has_paused_write(struct ceph_osd *osd,
+				 const struct ceph_osd_request_target *t,
+				 s64 tip)
 {
+	struct ceph_osdmap *map = osd->o_osdc->osdmap;
 	struct rb_node *n;
 	bool found = false;
 
@@ -3266,13 +3490,36 @@ static bool has_paused_write(struct ceph_osd *osd,
 
 		found = !req->r_linger && req->r_t.paused &&
 			(req->r_t.flags & CEPH_OSD_FLAG_WRITE) &&
-			!ceph_pg_compare(&req->r_t.pgid, &t->pgid) &&
-			req->r_t.target_oloc.pool_ns ==
-						t->target_oloc.pool_ns &&
-			!strcmp(req->r_t.target_oid.name, t->target_oid.name);
+			!strcmp(req->r_t.base_oid.name, t->base_oid.name) &&
+			req->r_t.base_oloc.pool_ns == t->base_oloc.pool_ns &&
+			migration_tip(map, req->r_t.base_oloc.pool) == tip;
 	}
 	mutex_unlock(&osd->lock);
 	return found;
+}
+
+/*
+ * Returns whether a write to the object of @lreq is waiting on its OSD, or
+ * on another to ask the source of a pool migration.  It keeps its tid when
+ * it is sent, and OSDs expect the writes of a client to an object in the
+ * order of their tids.
+ */
+static bool has_paused_write(struct ceph_osd_linger_request *lreq)
+{
+	struct ceph_osd_client *osdc = lreq->osdc;
+	s64 tip = migration_tip(osdc->osdmap, lreq->t.base_oloc.pool);
+	struct rb_node *n;
+	bool found;
+
+	found = osd_has_paused_write(lreq->osd, &lreq->t, tip);
+	if (!osdc->asks_source)
+		return found;
+
+	for (n = rb_first(&osdc->osds); n && !found; n = rb_next(n))
+		found = osd_has_paused_write(rb_entry(n, struct ceph_osd,
+						      o_node), &lreq->t, tip);
+	return found ||
+	       osd_has_paused_write(&osdc->homeless_osd, &lreq->t, tip);
 }
 
 static void send_linger(struct ceph_osd_linger_request *lreq)
@@ -3290,6 +3537,16 @@ static void send_linger(struct ceph_osd_linger_request *lreq)
 			cancel_linger_request(lreq->reg_req);
 		ceph_osdc_put_request(lreq->reg_req);
 	}
+	/*
+	 * A ping that is still at the source of a pool migration would have
+	 * the new request follow it there, see follow_earlier_write().
+	 */
+	if (lreq->ping_req) {
+		if (lreq->ping_req->r_osd)
+			cancel_linger_request(lreq->ping_req);
+		ceph_osdc_put_request(lreq->ping_req);
+		lreq->ping_req = NULL;
+	}
 
 	/*
 	 * A reconnect adds no data, so OSDs take it on a full pool.  If it
@@ -3298,7 +3555,7 @@ static void send_linger(struct ceph_osd_linger_request *lreq)
 	 * waits for space.
 	 */
 	if (lreq->is_watch && lreq->committed) {
-		if (has_paused_write(lreq->osd, &lreq->t))
+		if (has_paused_write(lreq))
 			lreq->t.flags &= ~CEPH_OSD_FLAG_FULL_TRY;
 		else
 			lreq->t.flags |= CEPH_OSD_FLAG_FULL_TRY;
@@ -3387,6 +3644,11 @@ static void send_linger_ping(struct ceph_osd_linger_request *lreq)
 		return;
 	}
 
+	/* the OSD fails a ping that comes ahead of the reconnect */
+	if (lreq->reg_req && lreq->reg_req->r_osd &&
+	    lreq->reg_req->r_t.ask_pool)
+		return;
+
 	lreq->ping_sent = jiffies;
 	dout("%s lreq %p linger_id %llu ping_sent %lu register_gen %u\n",
 	     __func__, lreq, lreq->linger_id, lreq->ping_sent,
@@ -3431,7 +3693,7 @@ static void linger_submit(struct ceph_osd_linger_request *lreq)
 	down_write(&osdc->lock);
 	linger_register(lreq);
 
-	calc_target(osdc, &lreq->t, false);
+	calc_target(osdc, &lreq->t, true);
 	osd = lookup_create_osd(osdc, lreq->t.osd, true);
 	link_linger(osd, lreq);
 
@@ -4128,6 +4390,35 @@ static bool target_pool_cleared_full(struct ceph_osd_client *osdc,
 	       pool_cleared_full(osdc, t->target_oloc.pool);
 }
 
+static bool osd_asks_source(struct ceph_osd *osd)
+{
+	bool asks = false;
+	struct rb_node *n;
+
+	mutex_lock(&osd->lock);
+	for (n = rb_first(&osd->o_requests); n && !asks; n = rb_next(n))
+		asks = rb_entry(n, struct ceph_osd_request,
+				r_node)->r_t.ask_pool;
+	mutex_unlock(&osd->lock);
+	return asks;
+}
+
+/* Spare new writes the search in follow_earlier_write(). */
+static void update_asks_source(struct ceph_osd_client *osdc)
+{
+	struct rb_node *n;
+	bool asks;
+
+	verify_osdc_wrlocked(osdc);
+	if (!osdc->asks_source)
+		return;
+
+	asks = osd_asks_source(&osdc->homeless_osd);
+	for (n = rb_first(&osdc->osds); n && !asks; n = rb_next(n))
+		asks = osd_asks_source(rb_entry(n, struct ceph_osd, o_node));
+	osdc->asks_source = asks;
+}
+
 static enum calc_target_result
 recalc_linger_target(struct ceph_osd_linger_request *lreq)
 {
@@ -4335,7 +4626,10 @@ static void kick_requests(struct ceph_osd_client *osdc,
 
 		osd = lookup_create_osd(osdc, req->r_t.osd, true);
 		link_request(osd, req);
-		if (!req->r_linger) {
+		/* a registration that asks the source isn't with its lreq */
+		lreq = req->r_linger ? req->r_priv : NULL;
+		if (!lreq ||
+		    (req->r_t.ask_pool && list_empty(&lreq->scan_item))) {
 			if (!osd_homeless(osd) && !req->r_t.paused)
 				send_request(req);
 		} else {
@@ -4349,6 +4643,8 @@ static void kick_requests(struct ceph_osd_client *osdc,
 
 		list_del_init(&lreq->scan_item);
 	}
+
+	update_asks_source(osdc);
 }
 
 /*
@@ -4523,9 +4819,13 @@ static void kick_osd_requests(struct ceph_osd *osd)
 		struct ceph_osd_request *req =
 		    rb_entry(n, struct ceph_osd_request, r_node);
 
+		struct ceph_osd_linger_request *lreq =
+		    req->r_linger ? req->r_priv : NULL;
+
 		n = rb_next(n); /* cancel_linger_request() */
 
-		if (!req->r_linger) {
+		/* see kick_requests() */
+		if (!lreq || (req->r_t.ask_pool && lreq->osd != osd)) {
 			if (!req->r_t.paused)
 				send_request(req);
 		} else {
