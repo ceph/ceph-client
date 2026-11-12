@@ -236,6 +236,9 @@ struct ceph_osd_request_target {
 	bool used_replica;
 	u64 ec_read_off;                   /* the read of a 1-op request */
 	u64 ec_read_len;                   /* ditto */
+	int ec_forced_shard;               /* for CEPH_OSD_FLAG_FORCE_OSD */
+	int ec_forced_osd;                 /* ditto: the OSD it was on */
+	s64 ec_forced_pool;                /* ditto: the pool it was in */
 	bool paused;
 
 	u32 epoch;
