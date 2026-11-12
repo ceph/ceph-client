@@ -20,6 +20,7 @@
 struct ceph_msg;
 struct ceph_snap_context;
 struct ceph_hobject_id;
+struct ceph_ec_split;
 struct ceph_osd_request;
 struct ceph_osd_client;
 
@@ -74,6 +75,8 @@ struct ceph_sparse_read {
 	u64				sr_plain_cap; /* plain op buffer size */
 	u32				sr_plain_len; /* plain op data size */
 	bool				sr_plain;     /* current op is plain */
+	u64				sr_cap;       /* packed op buffer size */
+	bool				sr_packed;    /* extents back to back */
 };
 
 /*
@@ -158,6 +161,8 @@ struct ceph_osd_req_op {
 			u32 truncate_seq;
 			int sparse_ext_cnt;
 			struct ceph_sparse_extent *sparse_ext;
+			/* the extents' data back to back, not in place */
+			bool sparse_packed;
 			struct ceph_osd_data osd_data;
 		} extent;
 		struct {
@@ -294,6 +299,7 @@ struct ceph_osd_request {
 	int r_attempts;
 	u32 r_map_dne_bound;
 	bool r_multi_data;                    /* reply data for several ops */
+	struct ceph_ec_split *r_ec_split;     /* EC split read in flight */
 
 	struct ceph_osd_req_op r_ops[] __counted_by(r_num_ops);
 };
@@ -437,6 +443,8 @@ struct ceph_osd_client {
 	atomic_t               num_requests;
 	atomic_t               num_homeless;
 	int                    abort_err;
+	u32                    abort_seq;       /* aborts so far */
+	int                    last_abort_err;
 	struct delayed_work    timeout_work;
 	struct delayed_work    osds_timeout_work;
 #ifdef CONFIG_DEBUG_FS
