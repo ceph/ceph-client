@@ -750,7 +750,7 @@ static char *__copy_xattr_names(struct ceph_inode_info *ci,
 		memcpy(dest, xattr->name, xattr->name_len);
 		dest[xattr->name_len] = '\0';
 
-		doutc(cl, "dest=%s %p (%s) (%d/%d)\n", dest, xattr, xattr->name,
+		doutc(cl, "dest=%s xattr=%p (%d/%d)\n", dest, xattr,
 		      xattr->name_len, ci->i_xattrs.names_size);
 
 		dest += xattr->name_len + 1;
@@ -774,7 +774,8 @@ void __ceph_destroy_xattrs(struct ceph_inode_info *ci)
 		xattr = rb_entry(p, struct ceph_inode_xattr, node);
 		tmp = p;
 		p = rb_next(tmp);
-		doutc(cl, "next p=%p (%.*s)\n", p, xattr->name_len, xattr->name);
+		/* Names borrowed from an older blob may already be stale. */
+		doutc(cl, "next p=%p xattr=%p\n", p, xattr);
 		rb_erase(tmp, &ci->i_xattrs.index);
 
 		__free_xattr(xattr);
