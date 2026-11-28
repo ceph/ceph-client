@@ -32,6 +32,21 @@
  * Implement the core CRUSH mapping algorithm.
  */
 
+/*
+ * MSR_FIRSTN rules serve replicated pools and MSR_INDEP rules erasure
+ * coded ones, as CrushWrapper::rule_valid_for_pool_type() allows.
+ */
+static int rule_type_matches(int rule_type, int type)
+{
+	if (rule_type == type)
+		return 1;
+	if (type == CRUSH_RULE_TYPE_REPLICATED)
+		return rule_type == CRUSH_RULE_TYPE_MSR_FIRSTN;
+	if (type == CRUSH_RULE_TYPE_ERASURE)
+		return rule_type == CRUSH_RULE_TYPE_MSR_INDEP;
+	return 0;
+}
+
 /**
  * crush_find_rule - find a crush_rule id for a given ruleset, type, and size.
  * @map: the crush_map
@@ -46,7 +61,7 @@ int crush_find_rule(const struct crush_map *map, int ruleset, int type, int size
 	for (i = 0; i < map->max_rules; i++) {
 		if (map->rules[i] &&
 		    map->rules[i]->mask.ruleset == ruleset &&
-		    map->rules[i]->mask.type == type &&
+		    rule_type_matches(map->rules[i]->mask.type, type) &&
 		    map->rules[i]->mask.min_size <= size &&
 		    map->rules[i]->mask.max_size >= size)
 			return i;
