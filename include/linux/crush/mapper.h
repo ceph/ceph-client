@@ -23,11 +23,7 @@ int crush_do_rule(const struct crush_map *map,
  * then allocate this much on its own, either on the stack, in a
  * per-thread long-lived buffer, or however it likes.
  */
-static inline size_t crush_work_size(const struct crush_map *map,
-				     int result_max)
-{
-	return map->working_size + result_max * 3 * sizeof(__u32);
-}
+size_t crush_work_size(const struct crush_map *map, int result_max);
 
 void crush_init_workspace(const struct crush_map *map, void *v);
 
