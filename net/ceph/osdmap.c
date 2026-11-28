@@ -470,6 +470,8 @@ static struct crush_map *crush_decode(void *pbyval, void *end)
         c->choose_local_fallback_tries = 5;
         c->choose_total_tries = 19;
 	c->chooseleaf_descend_once = 0;
+	c->msr_descents = 100;
+	c->msr_collision_tries = 100;
 
 	ceph_decode_need(p, end, 4*sizeof(u32), bad);
 	magic = ceph_decode_32(p);
@@ -681,6 +683,16 @@ static struct crush_map *crush_decode(void *pbyval, void *end)
 		err = decode_choose_args(p, end, c);
 		if (err)
 			goto fail;
+	}
+
+	if (*p != end) {
+		ceph_decode_need(p, end, 2 * sizeof(u32), bad);
+		c->msr_descents = ceph_decode_32(p);
+		c->msr_collision_tries = ceph_decode_32(p);
+		dout("crush decode tunable msr_descents = %d\n",
+		     c->msr_descents);
+		dout("crush decode tunable msr_collision_tries = %d\n",
+		     c->msr_collision_tries);
 	}
 
 done:
