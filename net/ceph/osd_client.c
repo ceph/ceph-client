@@ -2504,10 +2504,8 @@ static void finish_request(struct ceph_osd_request *req)
 
 	req->r_end_latency = ktime_get();
 
-	if (req->r_osd) {
-		ceph_init_sparse_read(&req->r_osd->o_sparse_read);
+	if (req->r_osd)
 		unlink_request(req->r_osd, req);
-	}
 	atomic_dec(&osdc->num_requests);
 
 	/*
@@ -3537,8 +3535,6 @@ static void handle_timeout(struct work_struct *work)
 		} else if (osd_keepalive_timed_out(osd)) {
 			pr_warn_ratelimited("osd%d not responding to keepalives, resetting session\n",
 					    osd->o_osd);
-			osd->o_sparse_op_idx = -1;
-			ceph_init_sparse_read(&osd->o_sparse_read);
 			if (!reopen_osd(osd))
 				kick_osd_requests(osd);
 			continue;
@@ -4327,9 +4323,6 @@ static void osd_fault(struct ceph_connection *con)
 		dout("%s osd%d unknown\n", __func__, osd->o_osd);
 		goto out_unlock;
 	}
-
-	osd->o_sparse_op_idx = -1;
-	ceph_init_sparse_read(&osd->o_sparse_read);
 
 	if (!reopen_osd(osd))
 		kick_osd_requests(osd);
@@ -5539,6 +5532,16 @@ static struct ceph_msg *get_reply(struct ceph_connection *con,
 		*skip = 1;
 		goto out_unlock_session;
 	}
+
+	/*
+	 * Each reply starts with the sparse read state reset, whatever
+	 * became of the reply before it.  Only the connection's own
+	 * worker may do this, and this is it: resetting the state when a
+	 * request finishes would pull it from under the reply that the
+	 * worker is receiving for another request of this OSD.
+	 */
+	osd->o_sparse_op_idx = -1;
+	ceph_init_sparse_read(&osd->o_sparse_read);
 
 	m = ceph_msg_get(req->r_reply);
 	m->sparse_read_total = srlen;
