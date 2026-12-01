@@ -1549,27 +1549,38 @@ static int pick_random_replica(const struct ceph_osds *acting)
 /*
  * Picks the closest replica based on client's location given by
  * crush_location option.  Prefers the primary if the locality is
- * the same.
+ * the same.  The primary need not be acting->osds[0]: a primary_temp
+ * names it without reordering the acting set.
  */
 static int pick_closest_replica(struct ceph_osd_client *osdc,
 				const struct ceph_osds *acting)
 {
 	struct ceph_options *opt = osdc->client->options;
-	int best_i, best_locality;
-	int i = 0, locality;
+	int best_i = 0, best_locality;
+	int i, locality;
 
-	do {
+	for (i = 0; i < acting->size; i++) {
+		if (acting->osds[i] == acting->primary) {
+			best_i = i;
+			break;
+		}
+	}
+	best_locality = ceph_get_crush_locality(osdc->osdmap,
+						acting->osds[best_i],
+						&opt->crush_locs);
+
+	for (i = 0; i < acting->size; i++) {
+		if (i == best_i)
+			continue;
 		locality = ceph_get_crush_locality(osdc->osdmap,
 						   acting->osds[i],
 						   &opt->crush_locs);
-		if (i == 0 ||
-		    (locality >= 0 && best_locality < 0) ||
-		    (locality >= 0 && best_locality >= 0 &&
-		     locality < best_locality)) {
+		if (locality >= 0 &&
+		    (best_locality < 0 || locality < best_locality)) {
 			best_i = i;
 			best_locality = locality;
 		}
-	} while (++i < acting->size);
+	}
 
 	dout("%s picked osd%d with locality %d, primary osd%d\n", __func__,
 	     acting->osds[best_i], best_locality, acting->primary);
@@ -1692,14 +1703,14 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 		    acting.size > 1) {
 			int pos;
 
-			WARN_ON(!is_read || acting.osds[0] != acting.primary);
+			WARN_ON(!is_read);
 			if (t->flags & CEPH_OSD_FLAG_BALANCE_READS) {
 				pos = pick_random_replica(&acting);
 			} else {
 				pos = pick_closest_replica(osdc, &acting);
 			}
 			t->osd = acting.osds[pos];
-			t->used_replica = pos > 0;
+			t->used_replica = t->osd != acting.primary;
 		} else {
 			t->osd = acting.primary;
 			t->used_replica = false;
