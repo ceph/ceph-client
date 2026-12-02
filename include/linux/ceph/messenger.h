@@ -258,6 +258,10 @@ struct ceph_msg_data_cursor {
 	};
 };
 
+/* ceph_msg::handover */
+#define CEPH_MSG_HANDED_OVER	1
+#define CEPH_MSG_WITHDRAWN	2
+
 /*
  * a single message.  it contains a header (src, dest, message type, etc.),
  * footer (crc values, mainly), a "front" message body, and possibly a
@@ -284,6 +288,7 @@ struct ceph_msg {
 	struct kref kref;
 	bool more_to_follow;
 	bool needs_out_seq;
+	u8 handover;			/* see ceph_msg_hand_over() */
 	u64 sparse_read_total;
 	int front_alloc_len;
 
@@ -617,6 +622,8 @@ extern void ceph_con_send(struct ceph_connection *con, struct ceph_msg *msg);
 
 extern void ceph_msg_revoke(struct ceph_msg *msg);
 extern void ceph_msg_revoke_incoming(struct ceph_msg *msg);
+extern void ceph_msg_hand_over(struct ceph_msg *msg,
+			       struct ceph_connection *con);
 
 extern void ceph_con_keepalive(struct ceph_connection *con);
 extern bool ceph_con_keepalive_expired(struct ceph_connection *con,
