@@ -1906,10 +1906,26 @@ void ceph_msg_revoke_incoming(struct ceph_msg *msg)
 			ceph_con_v1_revoke_incoming(con);
 		ceph_msg_put(con->in_msg);
 		con->in_msg = NULL;
+	} else if (msg->handover == CEPH_MSG_HANDED_OVER) {
+		dout("%s con %p msg %p withdrawn\n", __func__, con, msg);
+		msg->handover = CEPH_MSG_WITHDRAWN;
 	} else {
 		dout("%s con %p msg %p not current, in_msg %p\n", __func__,
 		     con, msg, con->in_msg);
 	}
+	mutex_unlock(&con->mutex);
+}
+
+/*
+ * For an alloc_msg op: @con is to receive into @msg.  The connection takes
+ * @msg up once it has its mutex back; ceph_msg_revoke_incoming() before
+ * that withdraws it, and the connection skips the message instead.
+ */
+void ceph_msg_hand_over(struct ceph_msg *msg, struct ceph_connection *con)
+{
+	mutex_lock(&con->mutex);
+	msg_con_set(msg, con);
+	msg->handover = CEPH_MSG_HANDED_OVER;
 	mutex_unlock(&con->mutex);
 }
 
@@ -2145,6 +2161,7 @@ int ceph_con_in_msg_alloc(struct ceph_connection *con,
 			  struct ceph_msg_header *hdr, int *skip)
 {
 	int middle_len = le32_to_cpu(hdr->middle_len);
+	bool withdrawn = false;
 	struct ceph_msg *msg;
 	int ret = 0;
 
@@ -2154,10 +2171,21 @@ int ceph_con_in_msg_alloc(struct ceph_connection *con,
 	mutex_unlock(&con->mutex);
 	msg = con->ops->alloc_msg(con, hdr, skip);
 	mutex_lock(&con->mutex);
+	if (msg) {
+		withdrawn = msg->handover == CEPH_MSG_WITHDRAWN;
+		msg->handover = 0;
+	}
 	if (con->state != CEPH_CON_S_OPEN) {
 		if (msg)
 			ceph_msg_put(msg);
 		return -EAGAIN;
+	}
+	if (withdrawn) {
+		dout("%s con %p msg %p withdrawn, skipping\n", __func__, con,
+		     msg);
+		ceph_msg_put(msg);
+		msg = NULL;
+		*skip = 1;
 	}
 	if (msg) {
 		BUG_ON(*skip);
