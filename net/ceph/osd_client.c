@@ -3575,8 +3575,6 @@ static void handle_timeout(struct work_struct *work)
 		} else if (osd_keepalive_timed_out(osd)) {
 			pr_warn_ratelimited("osd%d not responding to keepalives, resetting session\n",
 					    osd->o_osd);
-			osd->o_sparse_op_idx = -1;
-			ceph_init_sparse_read(&osd->o_sparse_read);
 			if (!reopen_osd(osd))
 				kick_osd_requests(osd);
 			continue;
