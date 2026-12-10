@@ -4215,13 +4215,15 @@ void ceph_osdc_handle_map(struct ceph_osd_client *osdc, struct ceph_msg *msg)
 	void *const end = p + msg->front.iov_len;
 	u32 nr_maps, maplen;
 	u32 epoch;
+	u32 failed_full_epoch = 0;
 	struct ceph_fsid fsid;
 	struct rb_root need_resend = RB_ROOT;
 	LIST_HEAD(need_resend_linger);
 	bool handled_incremental = false;
+	bool saw_incremental = false;
 	bool was_pauserd, was_pausewr;
 	bool pauserd, pausewr;
-	int err;
+	int err = 0;
 
 	dout("%s have %u\n", __func__, osdc->osdmap->epoch);
 	down_write(&osdc->lock);
@@ -4257,6 +4259,8 @@ void ceph_osdc_handle_map(struct ceph_osd_client *osdc, struct ceph_msg *msg)
 		} else {
 			dout("ignoring incremental map %u len %d\n",
 			     epoch, maplen);
+			if (epoch)
+				saw_incremental = true;
 		}
 		p += maplen;
 		nr_maps--;
@@ -4283,14 +4287,32 @@ void ceph_osdc_handle_map(struct ceph_osd_client *osdc, struct ceph_msg *msg)
 			dout("taking full map %u len %d\n", epoch, maplen);
 			err = handle_one_map(osdc, p, p + maplen, false,
 					     &need_resend, &need_resend_linger);
-			if (err)
+			if (err) {
+				failed_full_epoch = epoch;
 				goto bad;
+			}
 		}
 		p += maplen;
 		nr_maps--;
 	}
 
 done:
+	if (!osdc->osdmap->epoch) {
+		/*
+		 * No initial map is installed yet: do not clear the one-shot
+		 * subscription via ceph_monc_got_map().  If the monitor sent
+		 * incremental maps we cannot apply without a base map, renew
+		 * the full OSDMap subscription even if it is still wanted.
+		 */
+		if (saw_incremental) {
+			ceph_monc_want_map(&osdc->client->monc, CEPH_SUB_OSDMAP,
+					   0, false);
+			ceph_monc_renew_subs(&osdc->client->monc);
+		}
+		up_write(&osdc->lock);
+		return;
+	}
+
 	/*
 	 * subscribe to subsequent osdmap updates if full to ensure
 	 * we find out when we are no longer full and stop returning
@@ -4316,6 +4338,25 @@ done:
 bad:
 	pr_err("osdc handle_map corrupt msg\n");
 	ceph_msg_dump(msg);
+	/*
+	 * The initial OSDMap subscription is one-shot.  On -ENOMEM the
+	 * current map may still be valid, so leave the subscription at
+	 * epoch 0 for a monitor reconnect to retry it without an
+	 * immediate retry here.  On other decode errors, subscribe to
+	 * the next epoch so the monitor notifies us once a corrected
+	 * map is published instead of leaving the first mount stranded.
+	 */
+	if (!osdc->osdmap->epoch && failed_full_epoch) {
+		if (err == -ENOMEM) {
+			ceph_monc_want_map(&osdc->client->monc,
+					   CEPH_SUB_OSDMAP, 0, false);
+		} else if (failed_full_epoch < U32_MAX &&
+			   ceph_monc_want_map(&osdc->client->monc,
+					      CEPH_SUB_OSDMAP,
+					      failed_full_epoch + 1, false)) {
+			ceph_monc_renew_subs(&osdc->client->monc);
+		}
+	}
 	kick_requests(osdc, &need_resend, &need_resend_linger);
 	up_write(&osdc->lock);
 }
