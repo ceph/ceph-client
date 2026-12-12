@@ -2423,6 +2423,39 @@ static void maybe_request_map(struct ceph_osd_client *osdc)
 static void complete_request(struct ceph_osd_request *req, int err);
 static void send_map_check(struct ceph_osd_request *req);
 
+/*
+ * The messenger reads the extents of a sparse read into the reply data
+ * items and cannot cope with a requested length larger than the buffer
+ * set up to receive it (ceph_msg_data_cursor_init() BUGs).  That is a
+ * bug in the caller: fail the request instead of the box.
+ */
+static bool sparse_read_overflows(struct ceph_osd_request *req)
+{
+	int i;
+
+	if (!(req->r_flags & CEPH_OSD_FLAG_READ))
+		return false;
+
+	for (i = 0; i < req->r_num_ops; i++) {
+		struct ceph_osd_req_op *op = &req->r_ops[i];
+		u64 data_len;
+
+		if (op->op != CEPH_OSD_OP_SPARSE_READ)
+			continue;
+
+		data_len = ceph_osd_data_length(&op->extent.osd_data);
+		if (op->extent.length > data_len) {
+			pr_warn_ratelimited("%s: %s op %d sparse read %llu~%llu > buffer %llu\n",
+					    __func__, req->r_base_oid.name, i,
+					    op->extent.offset, op->extent.length,
+					    data_len);
+			WARN_ON_ONCE(1);
+			return true;
+		}
+	}
+	return false;
+}
+
 static void __submit_request(struct ceph_osd_request *req, bool wrlocked)
 {
 	struct ceph_osd_client *osdc = req->r_osdc;
@@ -2449,6 +2482,9 @@ again:
 	if (osdc->abort_err) {
 		dout("req %p abort_err %d\n", req, osdc->abort_err);
 		err = osdc->abort_err;
+	} else if (sparse_read_overflows(req)) {
+		dout("req %p sparse read overflows its buffer\n", req);
+		err = -EIO;
 	} else if (osdc->osdmap->epoch < osdc->epoch_barrier) {
 		dout("req %p epoch %u barrier %u\n", req, osdc->osdmap->epoch,
 		     osdc->epoch_barrier);
