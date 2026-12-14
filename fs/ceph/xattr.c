@@ -844,7 +844,7 @@ start:
 			goto start;
 		}
 		err = -EIO;
-		while (numattr--) {
+		while (numattr) {
 			int names_size, vals_size;
 
 			ceph_decode_32_safe(&p, end, len, bad);
@@ -864,10 +864,11 @@ start:
 				goto bad;
 
 			err = __set_xattr(ci, name, namelen, val, len,
-					  0, 0, &xattrs[numattr]);
+					  0, 0, &xattrs[numattr - 1]);
 
 			if (err < 0)
 				goto bad;
+			numattr--;
 		}
 		kfree(xattrs);
 	}
