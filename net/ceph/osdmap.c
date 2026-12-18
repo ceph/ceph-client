@@ -775,6 +775,21 @@ struct ceph_pg_pool_info *ceph_pg_pool_by_id(struct ceph_osdmap *map, u64 id)
 	return lookup_pg_pool(&map->pg_pools, id);
 }
 
+/*
+ * The pool that holds the data of pool @pi now: a pool migration source
+ * stub keeps its id but none of the data, and every stub of a migration
+ * chain names the newest pool as its target.
+ */
+static struct ceph_pg_pool_info *
+migration_tip(struct ceph_osdmap *map, struct ceph_pg_pool_info *pi)
+{
+	struct ceph_pg_pool_info *tpi = NULL;
+
+	if (pi->migration_target >= 0)
+		tpi = lookup_pg_pool(&map->pg_pools, pi->migration_target);
+	return tpi ?: pi;
+}
+
 const char *ceph_pg_pool_name_by_id(struct ceph_osdmap *map, u64 id)
 {
 	struct ceph_pg_pool_info *pi;
@@ -804,12 +819,22 @@ int ceph_pg_poolid_by_name(struct ceph_osdmap *map, const char *name)
 }
 EXPORT_SYMBOL(ceph_pg_poolid_by_name);
 
+/*
+ * The flags of pool @id, with the full flags of the pool that holds its
+ * data if it has migrated: a file layout keeps the id of the pool it was
+ * made for, which is then a stub that never gets full.
+ */
 u64 ceph_pg_pool_flags(struct ceph_osdmap *map, u64 id)
 {
 	struct ceph_pg_pool_info *pi;
 
 	pi = lookup_pg_pool(&map->pg_pools, id);
-	return pi ? pi->flags : 0;
+	if (!pi)
+		return 0;
+
+	return pi->flags | (migration_tip(map, pi)->flags &
+			    (CEPH_POOL_FLAG_FULL | CEPH_POOL_FLAG_FULL_QUOTA |
+			     CEPH_POOL_FLAG_NEARFULL));
 }
 EXPORT_SYMBOL(ceph_pg_pool_flags);
 
