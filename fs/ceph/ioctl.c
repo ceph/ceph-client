@@ -38,7 +38,9 @@ static long ceph_ioctl_get_layout(struct file *file, void __user *arg)
 static long __validate_layout(struct ceph_mds_client *mdsc,
 			      struct ceph_ioctl_layout *l)
 {
-	int i, err;
+	struct ceph_osd_client *osdc = &mdsc->fsc->client->osdc;
+	u64 *pools, root;
+	int i, n, err;
 
 	/* validate striping parameters */
 	if ((l->object_size & ~PAGE_MASK) ||
@@ -47,15 +49,28 @@ static long __validate_layout(struct ceph_mds_client *mdsc,
 	     ((unsigned)l->object_size % (unsigned)l->stripe_unit)))
 		return -EINVAL;
 
-	/* make sure it's a valid data pool */
+	/*
+	 * make sure it's a valid data pool: after a pool migration the pool's
+	 * name gives the migration target's id, while the MDS map keeps the
+	 * id the pool was added with, so compare their migration chains
+	 */
 	mutex_lock(&mdsc->mutex);
-	err = -EINVAL;
-	for (i = 0; i < mdsc->mdsmap->m_num_data_pg_pools; i++)
-		if (mdsc->mdsmap->m_data_pg_pools[i] == l->data_pool) {
-			err = 0;
-			break;
-		}
+	n = mdsc->mdsmap->m_num_data_pg_pools;
+	pools = kmemdup_array(mdsc->mdsmap->m_data_pg_pools, n,
+			      sizeof(*pools), GFP_KERNEL);
 	mutex_unlock(&mdsc->mutex);
+	if (!pools)
+		return -ENOMEM;
+
+	err = -EINVAL;
+	down_read(&osdc->lock);
+	root = ceph_pg_pool_migration_root(osdc->osdmap, l->data_pool);
+	for (i = 0; i < n && err; i++)
+		if (ceph_pg_pool_migration_root(osdc->osdmap,
+						pools[i]) == root)
+			err = 0;
+	up_read(&osdc->lock);
+	kfree(pools);
 	if (err)
 		return err;
 
@@ -219,7 +234,8 @@ static long ceph_ioctl_get_dataloc(struct file *file, void __user *arg)
 	oloc.pool_ns = ceph_try_get_string(ci->i_layout.pool_ns);
 	ceph_oid_printf(&oid, "%s", dl.object_name);
 
-	r = ceph_object_locator_to_pg(osdc->osdmap, &oid, &oloc, &pgid);
+	/* after a pool migration the layout's pool is a source stub */
+	r = ceph_object_locator_to_current_pg(osdc->osdmap, &oid, &oloc, &pgid);
 
 	ceph_oloc_destroy(&oloc);
 	if (r < 0) {
