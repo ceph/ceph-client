@@ -790,6 +790,12 @@ migration_tip(struct ceph_osdmap *map, struct ceph_pg_pool_info *pi)
 	return tpi ?: pi;
 }
 
+/*
+ * After a pool migration the pool's name belongs to the migration target
+ * and a source stub is named .migrate-N, while ids stored before it (a
+ * file layout's, a clone's parent's) are the stub's: name a stub by the
+ * pool that holds its data now.
+ */
 const char *ceph_pg_pool_name_by_id(struct ceph_osdmap *map, u64 id)
 {
 	struct ceph_pg_pool_info *pi;
@@ -801,7 +807,7 @@ const char *ceph_pg_pool_name_by_id(struct ceph_osdmap *map, u64 id)
 		return NULL;
 
 	pi = lookup_pg_pool(&map->pg_pools, id);
-	return pi ? pi->name : NULL;
+	return pi ? migration_tip(map, pi)->name : NULL;
 }
 EXPORT_SYMBOL(ceph_pg_pool_name_by_id);
 
