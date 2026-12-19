@@ -1851,6 +1851,7 @@ static void __ceph_flush_snaps(struct ceph_inode_info *ci,
 		struct ceph_cap *cap = ci->i_auth_cap;
 		struct ceph_cap_flush *cf = NULL, *iter;
 		int ret;
+		u32 mseq;
 
 		if (!(cap && cap->session == session)) {
 			doutc(cl, "%p %llx.%llx auth cap %p not mds%d, stop\n",
@@ -1872,6 +1873,7 @@ static void __ceph_flush_snaps(struct ceph_inode_info *ci,
 		first_tid = cf->tid + 1;
 
 		capsnap = container_of(cf, struct ceph_cap_snap, cap_flush);
+		mseq = cap->mseq;
 		refcount_inc(&capsnap->nref);
 		spin_unlock(&ci->i_ceph_lock);
 
@@ -1879,7 +1881,7 @@ static void __ceph_flush_snaps(struct ceph_inode_info *ci,
 		      ceph_vinop(inode), capsnap, cf->tid,
 		      ceph_cap_string(capsnap->dirty));
 
-		ret = __send_flush_snap(inode, session, capsnap, cap->mseq,
+		ret = __send_flush_snap(inode, session, capsnap, mseq,
 					oldest_flush_tid);
 		if (ret < 0) {
 			pr_err_client(cl, "error sending cap flushsnap, "
@@ -2787,6 +2789,7 @@ static void __kick_flushing_caps(struct ceph_mds_client *mdsc,
 	struct ceph_cap *cap;
 	struct ceph_cap_flush *cf;
 	int ret;
+	u32 mseq;
 	u64 first_tid = 0;
 	u64 last_snap_flush = 0;
 
@@ -2842,10 +2845,11 @@ static void __kick_flushing_caps(struct ceph_mds_client *mdsc,
 			      inode, ceph_vinop(inode), capsnap, cf->tid,
 			      ceph_cap_string(capsnap->dirty));
 
+			mseq = cap->mseq;
 			refcount_inc(&capsnap->nref);
 			spin_unlock(&ci->i_ceph_lock);
 
-			ret = __send_flush_snap(inode, session, capsnap, cap->mseq,
+			ret = __send_flush_snap(inode, session, capsnap, mseq,
 						oldest_flush_tid);
 			if (ret < 0) {
 				pr_err_client(cl, "error sending cap flushsnap,"
