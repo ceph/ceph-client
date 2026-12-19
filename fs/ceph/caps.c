@@ -2805,8 +2805,6 @@ static void __kick_flushing_caps(struct ceph_mds_client *mdsc,
 
 	cf = list_first_entry(&ci->i_cap_flush_list, struct ceph_cap_flush, i_list);
 	while (&cf->i_list != &ci->i_cap_flush_list) {
-		struct ceph_cap_flush *next;
-
 		if (cf->tid < first_tid) {
 			cf = list_next_entry(cf, i_list);
 			continue;
@@ -2820,7 +2818,6 @@ static void __kick_flushing_caps(struct ceph_mds_client *mdsc,
 		}
 
 		first_tid = cf->tid + 1;
-		next = list_next_entry(cf, i_list);
 
 		if (!cf->is_capsnap) {
 			struct cap_msg_args arg;
@@ -2861,7 +2858,14 @@ static void __kick_flushing_caps(struct ceph_mds_client *mdsc,
 		}
 
 		spin_lock(&ci->i_ceph_lock);
-		cf = next;
+		/*
+		 * A flush ack handled while i_ceph_lock was dropped frees every
+		 * cap_flush up to the acked tid, which may include the entry
+		 * after @cf.  Start over from the head; first_tid skips the
+		 * entries already sent.
+		 */
+		cf = list_first_entry(&ci->i_cap_flush_list,
+				      struct ceph_cap_flush, i_list);
 	}
 }
 
