@@ -307,6 +307,9 @@ static struct dentry *ceph_fh_to_dentry(struct super_block *sb,
 
 	if (fh_type == FILEID_BTRFS_WITH_PARENT) {
 		struct ceph_nfs_snapfh *sfh = (void *)fid->raw;
+
+		if (fh_len < CEPH_FH_SNAPPED_INODE_SIZE)
+			return NULL;
 		return __snapfh_to_dentry(sb, sfh, false);
 	}
 
@@ -427,6 +430,9 @@ static struct dentry *ceph_fh_to_parent(struct super_block *sb,
 
 	if (fh_type == FILEID_BTRFS_WITH_PARENT) {
 		struct ceph_nfs_snapfh *sfh = (void *)fid->raw;
+
+		if (fh_len < CEPH_FH_SNAPPED_INODE_SIZE)
+			return NULL;
 		return __snapfh_to_dentry(sb, sfh, true);
 	}
 
