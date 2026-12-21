@@ -654,6 +654,20 @@ extern int ceph_mdsc_do_request(struct ceph_mds_client *mdsc,
 				struct ceph_mds_request *req);
 extern void ceph_mdsc_release_dir_caps(struct ceph_mds_request *req);
 extern void ceph_mdsc_release_dir_caps_async(struct ceph_mds_request *req);
+
+/*
+ * The reply's result code.  It is server-controlled; values outside the
+ * errno range would become bogus pointers in ERR_PTR() users.
+ */
+static inline int ceph_mdsc_reply_result(const struct ceph_mds_request *req)
+{
+	int err = le32_to_cpu(req->r_reply_info.head->result);
+
+	if (err > 0 || err < -MAX_ERRNO)
+		return -EIO;
+	return err;
+}
+
 static inline void ceph_mdsc_get_request(struct ceph_mds_request *req)
 {
 	kref_get(&req->r_kref);
