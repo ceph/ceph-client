@@ -6561,10 +6561,11 @@ bool check_session_state(struct ceph_mds_session *s)
 
 	switch (s->s_state) {
 	case CEPH_MDS_SESSION_OPEN:
-		if (s->s_ttl && time_after(jiffies, s->s_ttl)) {
-			s->s_state = CEPH_MDS_SESSION_HUNG;
+		/* not after a teardown changed it meanwhile */
+		if (s->s_ttl && time_after(jiffies, s->s_ttl) &&
+		    cmpxchg(&s->s_state, CEPH_MDS_SESSION_OPEN,
+			    CEPH_MDS_SESSION_HUNG) == CEPH_MDS_SESSION_OPEN)
 			pr_info_client(cl, "mds%d hung\n", s->s_mds);
-		}
 		break;
 	case CEPH_MDS_SESSION_CLOSING:
 	case CEPH_MDS_SESSION_NEW:
