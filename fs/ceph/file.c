@@ -926,6 +926,7 @@ retry:
 			if (IS_ERR(new_inode)) {
 				err = PTR_ERR(new_inode);
 				new_inode = NULL;
+				ceph_put_string(rcu_dereference_raw(lo.pool_ns));
 				goto out_req;
 			}
 			WARN_ON_ONCE(!(inode_state_read_once(new_inode) & I_NEW));
