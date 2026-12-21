@@ -539,9 +539,10 @@ static int __get_snap_name(struct dentry *parent, char *name,
 			break;
 
 		BUG_ON(rinfo->dir_nr <= 0);
-		rde = rinfo->dir_entries + (rinfo->dir_nr - 1);
 		next_offset += rinfo->dir_nr;
-		last_name = kstrndup(rde->name, rde->name_len, GFP_KERNEL);
+		/* as sent, before it was decrypted in place */
+		last_name = kstrndup(rinfo->dir_last_name,
+				     rinfo->dir_last_name_len, GFP_KERNEL);
 		if (!last_name) {
 			err = -ENOMEM;
 			goto out;
