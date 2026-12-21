@@ -1092,7 +1092,10 @@ static bool __have_session(struct ceph_mds_client *mdsc, int mds)
 
 static int __verify_registered_session(struct ceph_mds_client *mdsc,
 				       struct ceph_mds_session *s)
+	__must_hold(&mdsc->mutex)
 {
+	lockdep_assert_held(&mdsc->mutex);
+
 	if (s->s_mds >= mdsc->max_sessions ||
 	    mdsc->sessions[s->s_mds] != s)
 		return -ENOENT;
