@@ -3473,6 +3473,7 @@ void ceph_inode_shutdown(struct inode *inode)
 	 * instead.  remove_session_caps_cb() does the same after purging.
 	 */
 	wake_up_all(&ci->i_cap_wq);
+	wake_up_all(&ceph_inode_to_fs_client(inode)->mdsc->cap_flushing_wq);
 
 	if (invalidate)
 		ceph_queue_invalidate(inode);
