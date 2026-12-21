@@ -4353,6 +4353,13 @@ static void handle_reply(struct ceph_mds_session *session, struct ceph_msg *msg)
 		goto out;
 	}
 
+	/* cleaned up for kick_requests()?  It resends or fails it. */
+	if (!req->r_attempts &&
+	    !test_bit(CEPH_MDS_R_GOT_UNSAFE, &req->r_req_flags)) {
+		mutex_unlock(&mdsc->mutex);
+		goto out;
+	}
+
 	/* dup? */
 	if ((test_bit(CEPH_MDS_R_GOT_UNSAFE, &req->r_req_flags) && !head->safe) ||
 	    (test_bit(CEPH_MDS_R_GOT_SAFE, &req->r_req_flags) && head->safe)) {
