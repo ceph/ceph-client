@@ -1280,6 +1280,9 @@ extern int ceph_setattr(const struct mnt_idmap *idmap,
 extern int ceph_getattr(const struct mnt_idmap *idmap,
 			const struct path *path, struct kstat *stat,
 			u32 request_mask, unsigned int flags);
+int __ceph_inode_shutdown(struct inode *inode, bool *invalidate);
+void ceph_inode_shutdown_finish(struct inode *inode, int iputs,
+				bool invalidate);
 void ceph_inode_shutdown(struct inode *inode);
 
 static inline bool ceph_inode_is_shutdown(const struct inode *inode)

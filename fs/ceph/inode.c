@@ -3449,23 +3449,34 @@ int ceph_getattr(const struct mnt_idmap *idmap, const struct path *path,
 	return err;
 }
 
-void ceph_inode_shutdown(struct inode *inode)
+/*
+ * Called under i_ceph_lock: mark the inode shut down and purge its caps.
+ * Returns the number of inode references to put with
+ * ceph_inode_shutdown_finish().
+ */
+int __ceph_inode_shutdown(struct inode *inode, bool *invalidate)
 {
 	struct ceph_inode_info *ci = ceph_inode(inode);
 	struct rb_node *p;
 	int iputs = 0;
-	bool invalidate = false;
 
-	spin_lock(&ci->i_ceph_lock);
+	lockdep_assert_held(&ci->i_ceph_lock);
+
 	set_bit(CEPH_I_SHUTDOWN_BIT, &ci->i_ceph_flags);
 	p = rb_first(&ci->i_caps);
 	while (p) {
 		struct ceph_cap *cap = rb_entry(p, struct ceph_cap, ci_node);
 
 		p = rb_next(p);
-		iputs += ceph_purge_inode_cap(inode, cap, &invalidate);
+		iputs += ceph_purge_inode_cap(inode, cap, invalidate);
 	}
-	spin_unlock(&ci->i_ceph_lock);
+	return iputs;
+}
+
+void ceph_inode_shutdown_finish(struct inode *inode, int iputs,
+				bool invalidate)
+{
+	struct ceph_inode_info *ci = ceph_inode(inode);
 
 	/*
 	 * The caps are gone now, so wake up anyone waiting for them -- they
@@ -3479,4 +3490,16 @@ void ceph_inode_shutdown(struct inode *inode)
 		ceph_queue_invalidate(inode);
 	while (iputs--)
 		iput(inode);
+}
+
+void ceph_inode_shutdown(struct inode *inode)
+{
+	struct ceph_inode_info *ci = ceph_inode(inode);
+	bool invalidate = false;
+	int iputs;
+
+	spin_lock(&ci->i_ceph_lock);
+	iputs = __ceph_inode_shutdown(inode, &invalidate);
+	spin_unlock(&ci->i_ceph_lock);
+	ceph_inode_shutdown_finish(inode, iputs, invalidate);
 }
