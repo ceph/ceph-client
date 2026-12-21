@@ -5001,13 +5001,9 @@ void ceph_handle_caps(struct ceph_mds_session *session,
 
 	mutex_lock(&session->s_mutex);
 
-	/*
-	 * Torn down while this message waited for s_mutex: the session's
-	 * caps were removed and must stay removed, see handle_session().
-	 */
-	if (session->s_state == CEPH_MDS_SESSION_CLOSED) {
-		doutc(cl, " mds%d session closed, dropping %s\n",
-		      session->s_mds, ceph_cap_op_name(op));
+	/* the session may have been torn down, closed or rejected */
+	if (!ceph_mdsc_session_alive(mdsc, session)) {
+		doutc(cl, " mds%d session is gone\n", session->s_mds);
 		goto done;
 	}
 
