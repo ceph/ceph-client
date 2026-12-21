@@ -1017,6 +1017,7 @@ struct ceph_dir_file_info {
 	/* readdir: position within a frag */
 	unsigned next_offset;  /* offset of next chunk (last_name's + 1) */
 	char *last_name;       /* last entry in previous chunk */
+	bool last_name_wire;   /* last_name is encrypted (or plain) already */
 	long long dir_release_count;
 	long long dir_ordered_count;
 	int readdir_cache_idx;

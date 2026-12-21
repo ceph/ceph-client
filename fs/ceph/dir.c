@@ -112,7 +112,7 @@ static int fpos_cmp(loff_t l, loff_t r)
 static int note_last_dentry(struct ceph_fs_client *fsc,
 			    struct ceph_dir_file_info *dfi,
 			    const char *name,
-		            int len, unsigned next_offset)
+			    int len, unsigned int next_offset, bool wire)
 {
 	char *buf = kmalloc(len+1, GFP_KERNEL);
 	if (!buf)
@@ -121,6 +121,7 @@ static int note_last_dentry(struct ceph_fs_client *fsc,
 	dfi->last_name = buf;
 	memcpy(dfi->last_name, name, len);
 	dfi->last_name[len] = 0;
+	dfi->last_name_wire = wire;
 	dfi->next_offset = next_offset;
 	doutc(fsc->client, "'%s'\n", dfi->last_name);
 	return 0;
@@ -287,11 +288,16 @@ static int __dcache_readdir(struct file *file,  struct dir_context *ctx,
 out:
 	ceph_readdir_cache_release(&cache_ctl);
 	if (last) {
+		bool nokey;
 		int ret;
 		di = ceph_dentry(last);
+		/* a no-key name is encrypted already */
+		spin_lock(&last->d_lock);
+		nokey = last->d_flags & DCACHE_NOKEY_NAME;
+		spin_unlock(&last->d_lock);
 		ret = note_last_dentry(fsc, dfi, last->d_name.name,
 				       last->d_name.len,
-				       fpos_off(di->offset) + 1);
+				       fpos_off(di->offset) + 1, nokey);
 		if (ret < 0)
 			err = ret;
 		dput(last);
@@ -436,10 +442,14 @@ more:
 			}
 			memcpy(req->r_path2, dfi->last_name, len);
 
-			err = ceph_encode_encrypted_dname(inode, req->r_path2, len);
-			if (err < 0) {
-				ceph_mdsc_put_request(req);
-				return err;
+			/* a decrypted name from the dcache? */
+			if (!dfi->last_name_wire) {
+				err = ceph_encode_encrypted_dname(inode,
+						req->r_path2, len);
+				if (err < 0) {
+					ceph_mdsc_put_request(req);
+					return err;
+				}
 			}
 		} else if (is_hash_order(ctx->pos)) {
 			req->r_args.readdir.offset_hash =
@@ -515,8 +525,9 @@ more:
 					rinfo->dir_entries + (rinfo->dir_nr-1);
 			unsigned next_offset = req->r_reply_info.dir_end ?
 					2 : (fpos_off(rde->offset) + 1);
-			err = note_last_dentry(fsc, dfi, rde->name,
-					       rde->name_len, next_offset);
+			err = note_last_dentry(fsc, dfi, rinfo->dir_last_name,
+					       rinfo->dir_last_name_len,
+					       next_offset, true);
 			if (err) {
 				ceph_mdsc_put_request(dfi->last_readdir);
 				dfi->last_readdir = NULL;

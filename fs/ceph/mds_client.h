@@ -218,6 +218,9 @@ struct ceph_mds_reply_info_parsed {
 			bool			      hash_order;
 			bool			      offset_hash;
 			struct ceph_mds_reply_dir_entry  *dir_entries;
+			/* last name as sent, to continue the listing */
+			char			      *dir_last_name;
+			u32			      dir_last_name_len;
 		};
 
 		/* for create results */

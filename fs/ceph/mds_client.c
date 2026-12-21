@@ -539,6 +539,16 @@ static int parse_reply_info_readdir(void **p, void *end,
 		*p += _name_len;
 		doutc(cl, "parsed dir dname '%.*s'\n", _name_len, _name);
 
+		/* before it is decrypted in place */
+		if (i == info->dir_nr - 1) {
+			info->dir_last_name = kmemdup(_name, _name_len, GFP_NOFS);
+			if (!info->dir_last_name) {
+				err = -ENOMEM;
+				goto out_bad;
+			}
+			info->dir_last_name_len = _name_len;
+		}
+
 		if (info->hash_order)
 			rde->raw_hash = ceph_str_hash(ci->i_dir_layout.dl_dir_hash,
 						      _name, _name_len);
@@ -947,6 +957,7 @@ static void destroy_reply_info(struct ceph_mds_reply_info_parsed *info)
 	if (!info->dir_entries)
 		return;
 
+	kfree(info->dir_last_name);
 	for (i = 0; i < info->dir_nr; i++) {
 		struct ceph_mds_reply_dir_entry *rde = info->dir_entries + i;
 
