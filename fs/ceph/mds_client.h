@@ -704,7 +704,8 @@ extern void ceph_reclaim_caps_nr(struct ceph_mds_client *mdsc, int nr);
 extern void ceph_queue_cap_unlink_work(struct ceph_mds_client *mdsc);
 extern int ceph_iterate_session_caps(struct ceph_mds_session *session,
 				     int (*cb)(struct inode *, int mds, void *),
-				     void *arg);
+				     void *arg)
+	__must_hold(&session->s_mutex);
 extern int ceph_mds_check_access(struct ceph_mds_client *mdsc, char *tpath,
 				 int mask);
 

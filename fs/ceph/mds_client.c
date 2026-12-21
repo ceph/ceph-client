@@ -2013,6 +2013,7 @@ static void cleanup_session_requests(struct ceph_mds_client *mdsc,
 int ceph_iterate_session_caps(struct ceph_mds_session *session,
 			      int (*cb)(struct inode *, int mds, void *),
 			      void *arg)
+	__must_hold(&session->s_mutex)
 {
 	struct ceph_client *cl = session->s_mdsc->fsc->client;
 	struct list_head *p;
@@ -2020,6 +2021,8 @@ int ceph_iterate_session_caps(struct ceph_mds_session *session,
 	struct inode *inode, *last_inode = NULL;
 	struct ceph_cap *old_cap = NULL;
 	int ret;
+
+	lockdep_assert_held(&session->s_mutex);
 
 	doutc(cl, "%p mds%d\n", session, session->s_mds);
 	spin_lock(&session->s_cap_lock);
