@@ -80,7 +80,8 @@ static inline bool ceph_vino_matches_parent(struct inode *parent,
  * moved between the time the request was issued and the reply arrived – fall
  * back to looking up the correct inode in the inode cache.
  *
- * A reference is *always* returned.  Callers that receive a different inode
+ * A reference is returned, or ERR_PTR(-ESTALE) if the reply's directory is
+ * not instantiated in the inode cache.  Callers that receive a different inode
  * than the original @parent are responsible for dropping the extra reference
  * once the reply has been processed.
  */
@@ -89,6 +90,7 @@ static struct inode *ceph_get_reply_dir(struct super_block *sb,
 					struct ceph_mds_reply_info_parsed *rinfo)
 {
 	struct ceph_vino vino;
+	struct inode *dir;
 
 	if (unlikely(!rinfo->diri.in))
 		return parent; /* nothing to compare against */
@@ -112,7 +114,12 @@ static struct inode *ceph_get_reply_dir(struct super_block *sb,
 	    "reply dir mismatch (parent valid %llx.%llx reply %llx.%llx)\n",
 	    ceph_ino(parent), ceph_snap(parent), vino.ino, vino.snap);
 
-	return ceph_get_inode(sb, vino, NULL);
+	/*
+	 * Don't wait for I_NEW or create an inode: our caller holds
+	 * snap_rwsem, which the owner of an I_NEW inode may need
+	 */
+	dir = ceph_find_inode_nowait(sb, vino);
+	return dir ?: ERR_PTR(-ESTALE);
 }
 
 /**
@@ -1760,9 +1767,6 @@ int ceph_fill_trace(struct super_block *sb, struct ceph_mds_request *req)
 					      &req->r_caps_reservation);
 			if (err < 0)
 				goto done;
-			if (parent_dir != req->r_parent &&
-			    (inode_state_read_once(parent_dir) & I_NEW))
-				unlock_new_inode(parent_dir);
 		} else {
 			WARN_ON_ONCE(1);
 		}
@@ -2042,12 +2046,8 @@ done:
 	}
 	/* Drop extra ref from ceph_get_reply_dir() if it returned a new inode */
 	if (!IS_ERR_OR_NULL(parent_dir) &&
-	    unlikely(parent_dir != req->r_parent)) {
-		if (inode_state_read_once(parent_dir) & I_NEW)
-			iget_failed(parent_dir);
-		else
-			iput(parent_dir);
-	}
+	    unlikely(parent_dir != req->r_parent))
+		iput(parent_dir);
 	doutc(cl, "done err=%d\n", err);
 	return err;
 }
