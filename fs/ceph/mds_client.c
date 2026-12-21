@@ -2372,25 +2372,25 @@ static int trim_caps_cb(struct inode *inode, int mds, void *arg)
 		ceph_remove_cap(mdsc, cap, ci, true);
 		(*remaining)--;
 	} else {
-		struct dentry *dentry;
-		bool pruned = false;
+		bool pruned = true;
 
 		/* try dropping referring dentries */
 		spin_unlock(&ci->i_ceph_lock);
-		dentry = d_find_any_alias(inode);
-		if (!dentry) {
-			/* nothing refers to it in the first place */
-			pruned = true;
-		} else if (drop_negative_children(dentry)) {
-			dput(dentry);
-			d_prune_aliases(inode);
-			pruned = true;
-		} else {
-			dput(dentry);
+		if (S_ISDIR(inode->i_mode)) {
+			struct dentry *dentry = d_find_any_alias(inode);
+
+			/* without an alias, nothing refers to it */
+			if (dentry) {
+				pruned = drop_negative_children(dentry);
+				dput(dentry);
+			}
 		}
 
 		if (pruned) {
 			int count;
+
+			/* the iterator's reference is enough to prune aliases */
+			d_prune_aliases(inode);
 
 			/*
 			 * ceph_drop_inode() keeps a regular file's inode
