@@ -1998,8 +1998,7 @@ static void cleanup_session_requests(struct ceph_mds_client *mdsc,
 	while (p) {
 		req = rb_entry(p, struct ceph_mds_request, r_node);
 		p = rb_next(p);
-		if (req->r_session &&
-		    req->r_session->s_mds == session->s_mds)
+		if (req->r_session == session)
 			req->r_attempts = 0;
 	}
 	mutex_unlock(&mdsc->mutex);
