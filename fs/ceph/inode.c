@@ -59,6 +59,7 @@ static int ceph_set_ino_cb(struct inode *inode, void *data)
 #endif
 
 	inode_set_iversion_raw(inode, 0);
+	ci->i_ceph_flags |= CEPH_I_HASHED;
 	percpu_counter_inc(&mdsc->metric.total_inodes);
 
 	return 0;
@@ -847,7 +848,8 @@ void ceph_evict_inode(struct inode *inode)
 
 	doutc(cl, "%p ino %llx.%llx\n", inode, ceph_vinop(inode));
 
-	percpu_counter_dec(&mdsc->metric.total_inodes);
+	if (ci->i_ceph_flags & CEPH_I_HASHED)
+		percpu_counter_dec(&mdsc->metric.total_inodes);
 
 	ci->i_subvolume_id = CEPH_SUBVOLUME_ID_NONE;
 
