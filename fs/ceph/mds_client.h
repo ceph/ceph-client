@@ -369,6 +369,7 @@ struct ceph_mds_request {
 #define CEPH_MDS_R_ASYNC_PUBLISHING	(12) /* async create not linked yet */
 #define CEPH_MDS_R_ASYNC_RESEND		(13) /* resend once it is linked */
 #define CEPH_MDS_R_ASYNC_FAILED		(14) /* linking it failed */
+#define CEPH_MDS_R_ASYNC_DONE		(15) /* completed before it was linked */
 	unsigned long	r_req_flags;
 
 	struct mutex r_fill_mutex;
