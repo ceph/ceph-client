@@ -929,7 +929,20 @@ retry:
 				ceph_put_string(rcu_dereference_raw(lo.pool_ns));
 				goto out_req;
 			}
-			WARN_ON_ONCE(!(inode_state_read_once(new_inode) & I_NEW));
+			/* the number is in use?  Create synchronously. */
+			if (!(inode_state_read_once(new_inode) & I_NEW)) {
+				pr_warn_ratelimited_client(cl,
+					"delegated inode 0x%llx is in use\n",
+					req->r_deleg_ino);
+				iput(new_inode);
+				ceph_mdsc_put_request(req);
+				ceph_release_acl_sec_ctx(&as_ctx);
+				memset(&as_ctx, 0, sizeof(as_ctx));
+				new_inode = NULL;
+				try_async = false;
+				ceph_put_string(rcu_dereference_raw(lo.pool_ns));
+				goto retry;
+			}
 
 			spin_lock(&dentry->d_lock);
 			di->flags |= CEPH_DENTRY_ASYNC_CREATE;
