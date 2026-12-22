@@ -255,8 +255,6 @@ static bool ceph_dirty_folio(struct address_space *mapping, struct folio *folio)
 		return false;
 	}
 
-	atomic64_inc(&mdsc->dirty_folios);
-
 	ci = ceph_inode(inode);
 
 	/* dirty the head */
@@ -268,11 +266,23 @@ static bool ceph_dirty_folio(struct address_space *mapping, struct folio *folio)
 						ci_item);
 		snapc = ceph_get_snap_context(capsnap->context);
 		capsnap->dirty_pages++;
-	} else {
-		BUG_ON(!ci->i_head_snapc);
+	} else if (ci->i_head_snapc) {
 		snapc = ceph_get_snap_context(ci->i_head_snapc);
 		++ci->i_wrbuffer_ref_head;
+	} else {
+		/*
+		 * A pinned folio can be redirtied after writeback or cap flush
+		 * dropped the last reference to i_head_snapc.  Without a snap
+		 * context it cannot be written back here; report the error.
+		 */
+		spin_unlock(&ci->i_ceph_lock);
+		pr_warn_ratelimited_client(cl,
+					   "%llx.%llx idx %lu dirtied without a snap context, dropping\n",
+					   ceph_vinop(inode), folio->index);
+		mapping_set_error(mapping, -EIO);
+		return false;
 	}
+	atomic64_inc(&mdsc->dirty_folios);
 	if (ci->i_wrbuffer_ref == 0)
 		ihold(inode);
 	++ci->i_wrbuffer_ref;
