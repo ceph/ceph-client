@@ -5099,6 +5099,7 @@ static int reconnect_caps_cb(struct inode *inode, int mds, void *arg)
 
 	if (recon_state->msg_version >= 2) {
 		int num_fcntl_locks, num_flock_locks;
+		int filled_fcntl, filled_flock;
 		struct ceph_filelock *flocks = NULL;
 		size_t struct_len, total_len = sizeof(u64);
 		u8 struct_v = 0;
@@ -5111,7 +5112,7 @@ encode_again:
 			num_flock_locks = 0;
 		}
 		if (num_fcntl_locks + num_flock_locks > 0) {
-			flocks = kmalloc_objs(struct ceph_filelock,
+			flocks = kzalloc_objs(struct ceph_filelock,
 					      num_fcntl_locks + num_flock_locks,
 					      GFP_NOFS);
 			if (!flocks) {
@@ -5120,7 +5121,9 @@ encode_again:
 			}
 			err = ceph_encode_locks_to_buffer(inode, flocks,
 							  num_fcntl_locks,
-							  num_flock_locks);
+							  num_flock_locks,
+							  &filled_fcntl,
+							  &filled_flock);
 			if (err) {
 				kfree(flocks);
 				flocks = NULL;
@@ -5128,6 +5131,14 @@ encode_again:
 					goto encode_again;
 				goto out_err;
 			}
+			/*
+			 * A concurrent unlock or close may have removed locks
+			 * after ceph_count_locks().  Only the encoded records
+			 * are valid, and flock records start right after the
+			 * encoded fcntl records.
+			 */
+			num_fcntl_locks = filled_fcntl;
+			num_flock_locks = filled_flock;
 		} else {
 			kfree(flocks);
 			flocks = NULL;

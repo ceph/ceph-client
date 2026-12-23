@@ -484,10 +484,15 @@ static int lock_to_ceph_filelock(struct inode *inode,
  * Encode the flock and fcntl locks for the given inode into the ceph_filelock
  * array. Must be called with inode->i_lock already held.
  * If we encounter more of a specific lock type than expected, return -ENOSPC.
+ *
+ * The lock lists are not held between the caller's count and this fill, so
+ * fewer records than counted may be encoded.  The per-class counts actually
+ * encoded are returned via @filled_fcntl and @filled_flock on success.
  */
 int ceph_encode_locks_to_buffer(struct inode *inode,
 				struct ceph_filelock *flocks,
-				int num_fcntl_locks, int num_flock_locks)
+				int num_fcntl_locks, int num_flock_locks,
+				int *filled_fcntl, int *filled_flock)
 {
 	struct file_lock *lock;
 	struct file_lock_context *ctx = locks_inode_context(inode);
@@ -500,6 +505,8 @@ int ceph_encode_locks_to_buffer(struct inode *inode,
 	doutc(cl, "encoding %d flock and %d fcntl locks\n", num_flock_locks,
 	      num_fcntl_locks);
 
+	*filled_fcntl = 0;
+	*filled_flock = 0;
 	if (!ctx)
 		return 0;
 
@@ -527,6 +534,8 @@ int ceph_encode_locks_to_buffer(struct inode *inode,
 		++l;
 	}
 fail:
+	*filled_fcntl = seen_fcntl;
+	*filled_flock = seen_flock;
 	spin_unlock(&ctx->flc_lock);
 	return err;
 }
