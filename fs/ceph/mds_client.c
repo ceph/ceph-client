@@ -905,6 +905,8 @@ static int parse_reply_info(struct ceph_mds_session *s, struct ceph_msg *msg,
 					     s->s_mdsc);
 		if (err < 0)
 			goto out_bad;
+	} else if (info->head->is_dentry || info->head->is_target) {
+		goto bad;
 	}
 
 	/* extra */
