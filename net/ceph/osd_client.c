@@ -1529,6 +1529,17 @@ static bool pool_full(struct ceph_osd_client *osdc, s64 pool_id)
 }
 
 /*
+ * Returns whether a request has to wait (or fail, with abort_on_full)
+ * while the cluster or its pool is full.
+ */
+static bool target_respects_full(const struct ceph_osd_request_target *t)
+{
+	return (t->flags & CEPH_OSD_FLAG_WRITE) &&
+	       !(t->flags & (CEPH_OSD_FLAG_FULL_TRY |
+			     CEPH_OSD_FLAG_FULL_FORCE));
+}
+
+/*
  * Returns whether a request should be blocked from being sent
  * based on the current osdmap and osd_client settings.
  */
@@ -1537,13 +1548,14 @@ static bool target_should_be_paused(struct ceph_osd_client *osdc,
 				    struct ceph_pg_pool_info *pi)
 {
 	bool pauserd = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSERD);
-	bool pausewr = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSEWR) ||
-		       ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
-		       __pool_full(pi);
+	bool pausewr = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSEWR);
+	bool full = ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
+		    __pool_full(pi);
 
 	WARN_ON(pi->id != t->target_oloc.pool);
 	return ((t->flags & CEPH_OSD_FLAG_READ) && pauserd) ||
 	       ((t->flags & CEPH_OSD_FLAG_WRITE) && pausewr) ||
+	       (target_respects_full(t) && full) ||
 	       (osdc->osdmap->epoch < osdc->epoch_barrier);
 }
 
@@ -2500,9 +2512,7 @@ again:
 		dout("req %p pauserd\n", req);
 		req->r_t.paused = true;
 		maybe_request_map(osdc);
-	} else if ((req->r_flags & CEPH_OSD_FLAG_WRITE) &&
-		   !(req->r_flags & (CEPH_OSD_FLAG_FULL_TRY |
-				     CEPH_OSD_FLAG_FULL_FORCE)) &&
+	} else if (target_respects_full(&req->r_t) &&
 		   (ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
 		    pool_full(osdc, req->r_t.base_oloc.pool))) {
 		dout("req %p full/pool_full\n", req);
@@ -2730,7 +2740,7 @@ static int abort_on_full_fn(struct ceph_osd_request *req, void *arg)
 	struct ceph_osd_client *osdc = req->r_osdc;
 	bool *victims = arg;
 
-	if ((req->r_flags & CEPH_OSD_FLAG_WRITE) &&
+	if (target_respects_full(&req->r_t) &&
 	    (ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
 	     pool_full(osdc, req->r_t.base_oloc.pool))) {
 		if (!*victims) {
@@ -3203,6 +3213,33 @@ static void linger_reconnect_cb(struct ceph_osd_request *req)
 	linger_put(lreq);
 }
 
+/*
+ * Returns whether a write to the object of @t is waiting on @osd.  It keeps
+ * its tid when it is sent, and OSDs expect the writes of a client to an
+ * object in the order of their tids.
+ */
+static bool has_paused_write(struct ceph_osd *osd,
+			     const struct ceph_osd_request_target *t)
+{
+	struct rb_node *n;
+	bool found = false;
+
+	mutex_lock(&osd->lock);
+	for (n = rb_first(&osd->o_requests); n && !found; n = rb_next(n)) {
+		const struct ceph_osd_request *req =
+		    rb_entry(n, struct ceph_osd_request, r_node);
+
+		found = !req->r_linger && req->r_t.paused &&
+			(req->r_t.flags & CEPH_OSD_FLAG_WRITE) &&
+			!ceph_pg_compare(&req->r_t.pgid, &t->pgid) &&
+			req->r_t.target_oloc.pool_ns ==
+						t->target_oloc.pool_ns &&
+			!strcmp(req->r_t.target_oid.name, t->target_oid.name);
+	}
+	mutex_unlock(&osd->lock);
+	return found;
+}
+
 static void send_linger(struct ceph_osd_linger_request *lreq)
 {
 	struct ceph_osd_client *osdc = lreq->osdc;
@@ -3220,6 +3257,19 @@ static void send_linger(struct ceph_osd_linger_request *lreq)
 			cancel_linger_request(req);
 		list_del_init(&req->r_private_item);
 		ceph_osdc_put_request(req);
+	}
+
+	/*
+	 * A reconnect adds no data, so OSDs take it on a full pool.  If it
+	 * waited for space, the pings would still go out and the OSD would
+	 * fail them.  But it must not overtake a write to the object that
+	 * waits for space.
+	 */
+	if (lreq->is_watch && lreq->committed) {
+		if (has_paused_write(lreq->osd, &lreq->t))
+			lreq->t.flags &= ~CEPH_OSD_FLAG_FULL_TRY;
+		else
+			lreq->t.flags |= CEPH_OSD_FLAG_FULL_TRY;
 	}
 
 	req = ceph_osdc_alloc_request(osdc, NULL, 1, true, GFP_NOIO);
@@ -3313,6 +3363,9 @@ static void send_linger_ping(struct ceph_osd_linger_request *lreq)
 	BUG_ON(!req);
 
 	target_copy(&req->r_t, &lreq->t);
+	/* a ping never waits for space, whatever lreq->t says */
+	req->r_flags |= CEPH_OSD_FLAG_FULL_TRY;
+	req->r_t.paused = false;
 	osd_req_op_watch_init(req, 0, CEPH_OSD_WATCH_OP_PING, lreq->linger_id,
 			      lreq->register_gen);
 	req->r_callback = linger_ping_cb;
