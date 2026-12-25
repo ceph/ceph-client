@@ -2780,7 +2780,7 @@ int ceph_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 					caps_are_flushed(inode, flush_tid));
 	}
 
-	if (err < 0)
+	if (err < 0 && !ret)
 		ret = err;
 
 	err = file_check_and_advance_wb_err(file);
