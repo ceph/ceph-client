@@ -934,9 +934,7 @@ static struct ceph_fs_client *create_fs_client(struct ceph_mount_options *fsopt,
 	hash_init(fsc->async_unlink_conflict);
 	spin_lock_init(&fsc->async_unlink_conflict_lock);
 
-	spin_lock(&ceph_fsc_lock);
-	list_add_tail(&fsc->metric_wakeup, &ceph_fsc_list);
-	spin_unlock(&ceph_fsc_lock);
+	INIT_LIST_HEAD(&fsc->metric_wakeup);
 
 	return fsc;
 
@@ -1401,6 +1399,11 @@ static int ceph_get_tree(struct fs_context *fc)
 	err = ceph_mdsc_init(fsc);
 	if (err < 0)
 		goto out;
+
+	/* param_set_metrics() uses fsc->mdsc of every client on the list */
+	spin_lock(&ceph_fsc_lock);
+	list_add_tail(&fsc->metric_wakeup, &ceph_fsc_list);
+	spin_unlock(&ceph_fsc_lock);
 
 	if (ceph_test_opt(fsc->client, NOSHARE))
 		compare_super = NULL;
