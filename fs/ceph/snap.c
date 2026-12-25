@@ -758,7 +758,8 @@ static void queue_realm_cap_snaps(struct ceph_mds_client *mdsc,
 				pr_err_client(cl,
 					"ENOMEM allocating ceph_cap_snap on %p\n",
 					inode);
-				return;
+				spin_lock(&realm->inodes_with_caps_lock);
+				continue;
 			}
 		}
 		capsnap->cap_flush.is_capsnap = true;
