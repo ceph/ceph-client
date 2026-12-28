@@ -23,16 +23,43 @@ Contact:	Sage Weil <sage@newdream.net>
 Description:
 		(WO) Remove rbd block device.
 
-		Usage: <dev-id> [force]
+		Usage: <dev-id> [force|full-force]
 
 		Example::
 
 		 $ echo 2 > /sys/bus/rbd/remove
+		 $ echo "2 full-force" > /sys/bus/rbd/remove
 
 		Optional "force" argument which when passed will wait for
 		running requests and then unmap the image. Requests sent to the
 		driver after initiating the removal will be failed. (August
 		2016, since 4.9.)
+
+		Optional "full-force" argument which implies "force" and
+		additionally aborts all in-flight I/O, exclusive lock, watch,
+		and monitor requests for an already mapped device, allowing
+		it to be unmapped even when the cluster is permanently
+		inaccessible (discarding any dirty pages).  It does not apply
+		to a device whose initial map has not finished yet.
+
+		Writes that fail with EIO after "full-force" may still reach
+		the image if the OSDs receive them before the client is
+		blocklisted (and without exclusive-lock, nothing blocklists
+		the client).
+
+		"full-force" skips network unlock and unwatch even when the
+		cluster is healthy.  Any held watch stays on the OSD until it
+		times out, while any held exclusive lock remains until the
+		next lock owner breaks it and blocklists the client address.
+		If other mappings share that ceph_client (i.e., the images
+		were not mapped with "noshare" before "full-force"), that
+		blocklist takes down those sibling mappings too: remapping
+		the image on the same host without "noshare" fails with
+		ESHUTDOWN and fails I/O on the siblings, while remapping with
+		"noshare" succeeds for the new map but still blocklists the
+		old client and fails I/O on the siblings.  Only mapping with
+		"noshare" beforehand isolates sibling mappings from each
+		other.
 
 
 What:		/sys/bus/rbd/add_single_major
