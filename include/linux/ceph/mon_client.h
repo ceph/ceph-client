@@ -62,6 +62,7 @@ struct ceph_mon_generic_request {
 
 	struct ceph_msg *request;  /* original request */
 	struct ceph_msg *reply;    /* and reply */
+	struct ceph_abort_ctx *abort_ctx;
 
 	union {
 		struct ceph_statfs *st;
@@ -135,17 +136,28 @@ void ceph_monc_renew_subs(struct ceph_mon_client *monc);
 
 extern int ceph_monc_wait_osdmap(struct ceph_mon_client *monc, u32 epoch,
 				 unsigned long timeout);
+int ceph_monc_wait_osdmap_abortable(struct ceph_mon_client *monc, u32 epoch,
+				    unsigned long timeout,
+				    struct ceph_abort_ctx *abort_ctx);
 
 int ceph_monc_do_statfs(struct ceph_mon_client *monc, u64 data_pool,
 			struct ceph_statfs *buf);
 
 int ceph_monc_get_version(struct ceph_mon_client *monc, const char *what,
 			  u64 *newest);
+int ceph_monc_get_version_abortable(struct ceph_mon_client *monc,
+				    const char *what, u64 *newest,
+				    struct ceph_abort_ctx *abort_ctx);
 int ceph_monc_get_version_async(struct ceph_mon_client *monc, const char *what,
 				ceph_monc_callback_t cb, u64 private_data);
 
 int ceph_monc_blocklist_add(struct ceph_mon_client *monc,
 			    struct ceph_entity_addr *client_addr);
+int ceph_monc_blocklist_add_abortable(struct ceph_mon_client *monc,
+				      struct ceph_entity_addr *client_addr,
+				      struct ceph_abort_ctx *abort_ctx);
+void ceph_monc_abort_ctx(struct ceph_mon_client *monc,
+			 struct ceph_abort_ctx *ctx, int err);
 
 extern int ceph_monc_open_session(struct ceph_mon_client *monc);
 

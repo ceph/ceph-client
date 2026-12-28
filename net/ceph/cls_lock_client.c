@@ -19,6 +19,7 @@
  * @tag: user-defined tag
  * @desc: user-defined lock description
  * @flags: lock flags
+ * @abort_ctx: optional per-owner abort context
  *
  * All operations on the same lock should use the same tag.
  */
@@ -26,7 +27,8 @@ int ceph_cls_lock(struct ceph_osd_client *osdc,
 		  struct ceph_object_id *oid,
 		  struct ceph_object_locator *oloc,
 		  char *lock_name, u8 type, char *cookie,
-		  char *tag, char *desc, u8 flags)
+		  char *tag, char *desc, u8 flags,
+		  struct ceph_abort_ctx *abort_ctx)
 {
 	int lock_op_buf_size;
 	int name_len = strlen(lock_name);
@@ -74,7 +76,7 @@ int ceph_cls_lock(struct ceph_osd_client *osdc,
 	     __func__, lock_name, type, cookie, tag, desc, flags);
 	ret = ceph_osdc_call(osdc, oid, oloc, "lock", "lock",
 			     CEPH_OSD_FLAG_WRITE, lock_op_page,
-			     lock_op_buf_size, NULL, NULL);
+			     lock_op_buf_size, NULL, NULL, abort_ctx);
 
 	dout("%s: status %d\n", __func__, ret);
 	__free_page(lock_op_page);
@@ -89,11 +91,13 @@ EXPORT_SYMBOL(ceph_cls_lock);
  * @oloc: object to lock
  * @lock_name: the name of the lock
  * @cookie: user-defined identifier for this instance of the lock
+ * @abort_ctx: optional per-owner abort context
  */
 int ceph_cls_unlock(struct ceph_osd_client *osdc,
 		    struct ceph_object_id *oid,
 		    struct ceph_object_locator *oloc,
-		    char *lock_name, char *cookie)
+		    char *lock_name, char *cookie,
+		    struct ceph_abort_ctx *abort_ctx)
 {
 	int unlock_op_buf_size;
 	int name_len = strlen(lock_name);
@@ -124,7 +128,7 @@ int ceph_cls_unlock(struct ceph_osd_client *osdc,
 	dout("%s lock_name %s cookie %s\n", __func__, lock_name, cookie);
 	ret = ceph_osdc_call(osdc, oid, oloc, "lock", "unlock",
 			     CEPH_OSD_FLAG_WRITE, unlock_op_page,
-			     unlock_op_buf_size, NULL, NULL);
+			     unlock_op_buf_size, NULL, NULL, abort_ctx);
 
 	dout("%s: status %d\n", __func__, ret);
 	__free_page(unlock_op_page);
@@ -140,12 +144,14 @@ EXPORT_SYMBOL(ceph_cls_unlock);
  * @lock_name: the name of the lock
  * @cookie: user-defined identifier for this instance of the lock
  * @locker: current lock owner
+ * @abort_ctx: optional per-owner abort context
  */
 int ceph_cls_break_lock(struct ceph_osd_client *osdc,
 			struct ceph_object_id *oid,
 			struct ceph_object_locator *oloc,
 			char *lock_name, char *cookie,
-			struct ceph_entity_name *locker)
+			struct ceph_entity_name *locker,
+			struct ceph_abort_ctx *abort_ctx)
 {
 	int break_op_buf_size;
 	int name_len = strlen(lock_name);
@@ -179,7 +185,7 @@ int ceph_cls_break_lock(struct ceph_osd_client *osdc,
 	     cookie, ENTITY_NAME(*locker));
 	ret = ceph_osdc_call(osdc, oid, oloc, "lock", "break_lock",
 			     CEPH_OSD_FLAG_WRITE, break_op_page,
-			     break_op_buf_size, NULL, NULL);
+			     break_op_buf_size, NULL, NULL, abort_ctx);
 
 	dout("%s: status %d\n", __func__, ret);
 	__free_page(break_op_page);
@@ -191,7 +197,8 @@ int ceph_cls_set_cookie(struct ceph_osd_client *osdc,
 			struct ceph_object_id *oid,
 			struct ceph_object_locator *oloc,
 			char *lock_name, u8 type, char *old_cookie,
-			char *tag, char *new_cookie)
+			char *tag, char *new_cookie,
+			struct ceph_abort_ctx *abort_ctx)
 {
 	int cookie_op_buf_size;
 	int name_len = strlen(lock_name);
@@ -230,7 +237,7 @@ int ceph_cls_set_cookie(struct ceph_osd_client *osdc,
 	     __func__, lock_name, type, old_cookie, tag, new_cookie);
 	ret = ceph_osdc_call(osdc, oid, oloc, "lock", "set_cookie",
 			     CEPH_OSD_FLAG_WRITE, cookie_op_page,
-			     cookie_op_buf_size, NULL, NULL);
+			     cookie_op_buf_size, NULL, NULL, abort_ctx);
 
 	dout("%s: status %d\n", __func__, ret);
 	__free_page(cookie_op_page);
@@ -344,7 +351,8 @@ int ceph_cls_lock_info(struct ceph_osd_client *osdc,
 		       struct ceph_object_id *oid,
 		       struct ceph_object_locator *oloc,
 		       char *lock_name, u8 *type, char **tag,
-		       struct ceph_locker **lockers, u32 *num_lockers)
+		       struct ceph_locker **lockers, u32 *num_lockers,
+		       struct ceph_abort_ctx *abort_ctx)
 {
 	int get_info_op_buf_size;
 	int name_len = strlen(lock_name);
@@ -379,7 +387,8 @@ int ceph_cls_lock_info(struct ceph_osd_client *osdc,
 	dout("%s lock_name %s\n", __func__, lock_name);
 	ret = ceph_osdc_call(osdc, oid, oloc, "lock", "get_info",
 			     CEPH_OSD_FLAG_READ, get_info_op_page,
-			     get_info_op_buf_size, &reply_page, &reply_len);
+			     get_info_op_buf_size, &reply_page, &reply_len,
+			     abort_ctx);
 
 	dout("%s: status %d\n", __func__, ret);
 	if (ret >= 0) {

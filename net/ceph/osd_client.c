@@ -10,6 +10,7 @@
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/wait_bit.h>
 #ifdef CONFIG_BLOCK
 #include <linux/bio.h>
 #endif
@@ -503,6 +504,7 @@ static void ceph_osdc_release_request(struct kref *kref)
 
 	target_destroy(&req->r_t);
 	ceph_put_snap_context(req->r_snapc);
+	ceph_abort_ctx_put(req->r_abort_ctx);
 
 	if (req->r_mempool)
 		mempool_free(req, req->r_osdc->req_mempool);
@@ -2482,6 +2484,11 @@ again:
 	if (osdc->abort_err) {
 		dout("req %p abort_err %d\n", req, osdc->abort_err);
 		err = osdc->abort_err;
+	} else if (req->r_abort_ctx &&
+		   READ_ONCE(req->r_abort_ctx->abort_err)) {
+		err = READ_ONCE(req->r_abort_ctx->abort_err);
+		dout("req %p ctx %p abort_err %d\n", req, req->r_abort_ctx,
+		     err);
 	} else if (sparse_read_overflows(req)) {
 		dout("req %p sparse read overflows its buffer\n", req);
 		err = -EIO;
@@ -2864,6 +2871,7 @@ static void linger_release(struct kref *kref)
 	ceph_osdc_put_request(lreq->reg_req);
 	ceph_osdc_put_request(lreq->ping_req);
 	target_destroy(&lreq->t);
+	ceph_abort_ctx_put(lreq->abort_ctx);
 	kfree(lreq);
 }
 
@@ -2956,18 +2964,6 @@ static bool __linger_registered(struct ceph_osd_linger_request *lreq)
 	verify_osdc_locked(lreq->osdc);
 
 	return !RB_EMPTY_NODE(&lreq->osdc_node);
-}
-
-static bool linger_registered(struct ceph_osd_linger_request *lreq)
-{
-	struct ceph_osd_client *osdc = lreq->osdc;
-	bool registered;
-
-	down_read(&osdc->lock);
-	registered = __linger_registered(lreq);
-	up_read(&osdc->lock);
-
-	return registered;
 }
 
 static void linger_register(struct ceph_osd_linger_request *lreq)
@@ -3063,13 +3059,46 @@ static void lwork_queue(struct linger_work *lwork)
 	queue_work(osdc->notify_wq, &lwork->work);
 }
 
+static bool linger_begin_notify(struct ceph_osd_linger_request *lreq,
+				struct ceph_abort_ctx **pctx)
+{
+	struct ceph_osd_client *osdc = lreq->osdc;
+	struct ceph_abort_ctx *ctx = NULL;
+	bool active = false;
+
+	down_read(&osdc->lock);
+	if (__linger_registered(lreq) &&
+	    !(lreq->abort_ctx && READ_ONCE(lreq->abort_ctx->abort_err))) {
+		active = true;
+		if (lreq->abort_ctx) {
+			ctx = ceph_abort_ctx_get(lreq->abort_ctx);
+			atomic_inc(&ctx->active_notifies);
+		}
+	}
+	up_read(&osdc->lock);
+
+	*pctx = ctx;
+	return active;
+}
+
+static void linger_end_notify(struct ceph_abort_ctx *ctx)
+{
+	if (!ctx)
+		return;
+
+	if (atomic_dec_and_test(&ctx->active_notifies))
+		wake_up_var(&ctx->active_notifies);
+	ceph_abort_ctx_put(ctx);
+}
+
 static void do_watch_notify(struct work_struct *w)
 {
 	struct linger_work *lwork = container_of(w, struct linger_work, work);
 	struct ceph_osd_linger_request *lreq = lwork->lreq;
+	struct ceph_abort_ctx *ctx;
 
-	if (!linger_registered(lreq)) {
-		dout("%s lreq %p not registered\n", __func__, lreq);
+	if (!linger_begin_notify(lreq, &ctx)) {
+		dout("%s lreq %p not registered or aborted\n", __func__, lreq);
 		goto out;
 	}
 
@@ -3080,6 +3109,7 @@ static void do_watch_notify(struct work_struct *w)
 	lreq->wcb(lreq->data, lwork->notify.notify_id, lreq->linger_id,
 		  lwork->notify.notifier_id, lwork->notify.payload,
 		  lwork->notify.payload_len);
+	linger_end_notify(ctx);
 
 out:
 	ceph_msg_put(lwork->notify.msg);
@@ -3090,14 +3120,16 @@ static void do_watch_error(struct work_struct *w)
 {
 	struct linger_work *lwork = container_of(w, struct linger_work, work);
 	struct ceph_osd_linger_request *lreq = lwork->lreq;
+	struct ceph_abort_ctx *ctx;
 
-	if (!linger_registered(lreq)) {
-		dout("%s lreq %p not registered\n", __func__, lreq);
+	if (!linger_begin_notify(lreq, &ctx)) {
+		dout("%s lreq %p not registered or aborted\n", __func__, lreq);
 		goto out;
 	}
 
 	dout("%s lreq %p err %d\n", __func__, lreq, lwork->error.err);
 	lreq->errcb(lreq->data, lreq->linger_id, lwork->error.err);
+	linger_end_notify(ctx);
 
 out:
 	lwork_free(lwork);
@@ -3192,7 +3224,9 @@ static void linger_reconnect_cb(struct ceph_osd_request *req)
 	dout("%s lreq %p linger_id %llu result %d last_error %d\n", __func__,
 	     lreq, lreq->linger_id, req->r_result, lreq->last_error);
 	if (req->r_result < 0) {
-		if (!lreq->last_error) {
+		if (!lreq->last_error &&
+		    !(lreq->abort_ctx &&
+		      READ_ONCE(lreq->abort_ctx->abort_err))) {
 			lreq->last_error = normalize_watch_error(req->r_result);
 			queue_watch_error(lreq);
 		}
@@ -3221,6 +3255,7 @@ static void send_linger(struct ceph_osd_linger_request *lreq)
 
 	req = ceph_osdc_alloc_request(osdc, NULL, 1, true, GFP_NOIO);
 	BUG_ON(!req);
+	req->r_abort_ctx = ceph_abort_ctx_get(lreq->abort_ctx);
 
 	target_copy(&req->r_t, &lreq->t);
 	req->r_mtime = lreq->mtime;
@@ -3277,7 +3312,9 @@ static void linger_ping_cb(struct ceph_osd_request *req)
 	if (lreq->register_gen == req->r_ops[0].watch.gen) {
 		if (!req->r_result) {
 			lreq->watch_valid_thru = lreq->ping_sent;
-		} else if (!lreq->last_error) {
+		} else if (!lreq->last_error &&
+			   !(lreq->abort_ctx &&
+			     READ_ONCE(lreq->abort_ctx->abort_err))) {
 			lreq->last_error = normalize_watch_error(req->r_result);
 			queue_watch_error(lreq);
 		}
@@ -3302,6 +3339,9 @@ static void send_linger_ping(struct ceph_osd_linger_request *lreq)
 		return;
 	}
 
+	if (lreq->abort_ctx && READ_ONCE(lreq->abort_ctx->abort_err))
+		return;
+
 	lreq->ping_sent = jiffies;
 	dout("%s lreq %p linger_id %llu ping_sent %lu register_gen %u\n",
 	     __func__, lreq, lreq->linger_id, lreq->ping_sent,
@@ -3315,6 +3355,7 @@ static void send_linger_ping(struct ceph_osd_linger_request *lreq)
 
 	req = ceph_osdc_alloc_request(osdc, NULL, 1, true, GFP_NOIO);
 	BUG_ON(!req);
+	req->r_abort_ctx = ceph_abort_ctx_get(lreq->abort_ctx);
 
 	target_copy(&req->r_t, &lreq->t);
 	osd_req_op_watch_init(req, 0, CEPH_OSD_WATCH_OP_PING, lreq->linger_id,
@@ -4930,7 +4971,8 @@ ceph_osdc_watch(struct ceph_osd_client *osdc,
 		struct ceph_object_locator *oloc,
 		rados_watchcb2_t wcb,
 		rados_watcherrcb_t errcb,
-		void *data)
+		void *data,
+		struct ceph_abort_ctx *abort_ctx)
 {
 	struct ceph_osd_linger_request *lreq;
 	int ret;
@@ -4943,6 +4985,7 @@ ceph_osdc_watch(struct ceph_osd_client *osdc,
 	lreq->wcb = wcb;
 	lreq->errcb = errcb;
 	lreq->data = data;
+	lreq->abort_ctx = ceph_abort_ctx_get(abort_ctx);
 	lreq->watch_valid_thru = jiffies;
 
 	ceph_oid_copy(&lreq->t.base_oid, oid);
@@ -4985,6 +5028,7 @@ int ceph_osdc_unwatch(struct ceph_osd_client *osdc,
 		goto out_cancel;
 	}
 
+	req->r_abort_ctx = ceph_abort_ctx_get(lreq->abort_ctx);
 	ceph_oid_copy(&req->r_base_oid, &lreq->t.base_oid);
 	ceph_oloc_copy(&req->r_base_oloc, &lreq->t.base_oloc);
 	req->r_flags = CEPH_OSD_FLAG_WRITE;
@@ -5011,6 +5055,18 @@ out_cancel:
 	return ret;
 }
 EXPORT_SYMBOL(ceph_osdc_unwatch);
+
+/*
+ * Cancel watch locally without sending CEPH_OSD_WATCH_OP_UNWATCH.
+ * Releases a ref.
+ */
+void ceph_osdc_cancel_watch(struct ceph_osd_client *osdc,
+			    struct ceph_osd_linger_request *lreq)
+{
+	linger_cancel(lreq);
+	linger_put(lreq);
+}
+EXPORT_SYMBOL(ceph_osdc_cancel_watch);
 
 static int osd_req_op_notify_ack_init(struct ceph_osd_request *req, int which,
 				      u64 notify_id, u64 cookie, void *payload,
@@ -5050,7 +5106,8 @@ int ceph_osdc_notify_ack(struct ceph_osd_client *osdc,
 			 u64 notify_id,
 			 u64 cookie,
 			 void *payload,
-			 u32 payload_len)
+			 u32 payload_len,
+			 struct ceph_abort_ctx *abort_ctx)
 {
 	struct ceph_osd_request *req;
 	int ret;
@@ -5059,6 +5116,7 @@ int ceph_osdc_notify_ack(struct ceph_osd_client *osdc,
 	if (!req)
 		return -ENOMEM;
 
+	req->r_abort_ctx = ceph_abort_ctx_get(abort_ctx);
 	ceph_oid_copy(&req->r_base_oid, oid);
 	ceph_oloc_copy(&req->r_base_oloc, oloc);
 	req->r_flags = CEPH_OSD_FLAG_READ;
@@ -5096,7 +5154,8 @@ int ceph_osdc_notify(struct ceph_osd_client *osdc,
 		     u32 payload_len,
 		     u32 timeout,
 		     struct page ***preply_pages,
-		     size_t *preply_len)
+		     size_t *preply_len,
+		     struct ceph_abort_ctx *abort_ctx)
 {
 	struct ceph_osd_linger_request *lreq;
 	int ret;
@@ -5110,6 +5169,8 @@ int ceph_osdc_notify(struct ceph_osd_client *osdc,
 	lreq = linger_alloc(osdc);
 	if (!lreq)
 		return -ENOMEM;
+
+	lreq->abort_ctx = ceph_abort_ctx_get(abort_ctx);
 
 	lreq->request_pl = ceph_pagelist_alloc(GFP_NOIO);
 	if (!lreq->request_pl) {
@@ -5229,7 +5290,8 @@ int ceph_osdc_list_watchers(struct ceph_osd_client *osdc,
 			    struct ceph_object_id *oid,
 			    struct ceph_object_locator *oloc,
 			    struct ceph_watch_item **watchers,
-			    u32 *num_watchers)
+			    u32 *num_watchers,
+			    struct ceph_abort_ctx *abort_ctx)
 {
 	struct ceph_osd_request *req;
 	struct page **pages;
@@ -5239,6 +5301,7 @@ int ceph_osdc_list_watchers(struct ceph_osd_client *osdc,
 	if (!req)
 		return -ENOMEM;
 
+	req->r_abort_ctx = ceph_abort_ctx_get(abort_ctx);
 	ceph_oid_copy(&req->r_base_oid, oid);
 	ceph_oloc_copy(&req->r_base_oloc, oloc);
 	req->r_flags = CEPH_OSD_FLAG_READ;
@@ -5284,6 +5347,72 @@ void ceph_osdc_flush_notifies(struct ceph_osd_client *osdc)
 }
 EXPORT_SYMBOL(ceph_osdc_flush_notifies);
 
+struct abort_ctx_arg {
+	struct ceph_abort_ctx *ctx;
+	int err;
+};
+
+static int abort_ctx_fn(struct ceph_osd_request *req, void *arg)
+{
+	struct abort_ctx_arg *a = arg;
+
+	if (req->r_abort_ctx == a->ctx)
+		abort_request(req, a->err);
+	return 0; /* continue iteration */
+}
+
+/*
+ * Abort all in-flight OSD and linger requests associated with @ctx with @err,
+ * and arrange for any future requests bound to @ctx to fail immediately.
+ */
+void ceph_osdc_abort_ctx(struct ceph_osd_client *osdc,
+			 struct ceph_abort_ctx *ctx, int err)
+{
+	struct abort_ctx_arg arg = {
+		.ctx = ctx,
+		.err = err,
+	};
+	struct rb_node *n;
+
+	dout("%s osdc %p ctx %p err %d\n", __func__, osdc, ctx, err);
+	down_write(&osdc->lock);
+	WRITE_ONCE(ctx->abort_err, err);
+	for_each_request(osdc, abort_ctx_fn, &arg);
+
+	for (n = rb_first(&osdc->linger_requests); n; n = rb_next(n)) {
+		struct ceph_osd_linger_request *lreq =
+			rb_entry(n, struct ceph_osd_linger_request, osdc_node);
+
+		if (lreq->abort_ctx != ctx)
+			continue;
+
+		mutex_lock(&lreq->lock);
+		linger_reg_commit_complete(lreq, err);
+		if (!lreq->is_watch &&
+		    !completion_done(&lreq->notify_finish_wait)) {
+			lreq->notify_finish_error = err;
+			complete_all(&lreq->notify_finish_wait);
+		}
+		mutex_unlock(&lreq->lock);
+	}
+	up_write(&osdc->lock);
+}
+EXPORT_SYMBOL(ceph_osdc_abort_ctx);
+
+/*
+ * Wait for any currently running watch/notify callbacks bound to @ctx to
+ * finish, without waiting for unrelated watches sharing osdc->notify_wq.
+ */
+void ceph_osdc_wait_notifies_ctx(struct ceph_abort_ctx *ctx)
+{
+	if (!ctx)
+		return;
+
+	wait_var_event(&ctx->active_notifies,
+		       !atomic_read(&ctx->active_notifies));
+}
+EXPORT_SYMBOL(ceph_osdc_wait_notifies_ctx);
+
 /*
  * Wait for the request callbacks queued on completion_wq to finish - for
  * use before freeing what those callbacks touch
@@ -5315,7 +5444,8 @@ int ceph_osdc_call(struct ceph_osd_client *osdc,
 		   const char *class, const char *method,
 		   unsigned int flags,
 		   struct page *req_page, size_t req_len,
-		   struct page **resp_pages, size_t *resp_len)
+		   struct page **resp_pages, size_t *resp_len,
+		   struct ceph_abort_ctx *abort_ctx)
 {
 	struct ceph_osd_request *req;
 	int ret;
@@ -5327,6 +5457,7 @@ int ceph_osdc_call(struct ceph_osd_client *osdc,
 	if (!req)
 		return -ENOMEM;
 
+	req->r_abort_ctx = ceph_abort_ctx_get(abort_ctx);
 	ceph_oid_copy(&req->r_base_oid, oid);
 	ceph_oloc_copy(&req->r_base_oloc, oloc);
 	req->r_flags = flags;

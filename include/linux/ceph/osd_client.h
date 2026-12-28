@@ -264,6 +264,7 @@ struct ceph_osd_request {
 	struct inode *r_inode;         	      /* for use by callbacks */
 	struct list_head r_private_item;      /* ditto */
 	void *r_priv;			      /* ditto */
+	struct ceph_abort_ctx *r_abort_ctx;   /* per-owner abort context */
 
 	/* set by submitter */
 	u64 r_snapid;                         /* for reads, CEPH_NOSNAP o/w */
@@ -310,6 +311,7 @@ typedef void (*rados_watcherrcb_t)(void *arg, u64 cookie, int err);
 
 struct ceph_osd_linger_request {
 	struct ceph_osd_client *osdc;
+	struct ceph_abort_ctx *abort_ctx;
 	u64 linger_id;
 	bool committed;
 	bool is_watch;                  /* watch or notify */
@@ -455,6 +457,9 @@ extern void ceph_osdc_handle_map(struct ceph_osd_client *osdc,
 void ceph_osdc_update_epoch_barrier(struct ceph_osd_client *osdc, u32 eb);
 void ceph_osdc_abort_requests(struct ceph_osd_client *osdc, int err);
 void ceph_osdc_clear_abort_err(struct ceph_osd_client *osdc);
+void ceph_osdc_abort_ctx(struct ceph_osd_client *osdc,
+			 struct ceph_abort_ctx *ctx, int err);
+void ceph_osdc_wait_notifies_ctx(struct ceph_abort_ctx *ctx);
 
 #define osd_req_op_data(oreq, whch, typ, fld)				\
 ({									\
@@ -594,7 +599,8 @@ int ceph_osdc_call(struct ceph_osd_client *osdc,
 		   const char *class, const char *method,
 		   unsigned int flags,
 		   struct page *req_page, size_t req_len,
-		   struct page **resp_pages, size_t *resp_len);
+		   struct page **resp_pages, size_t *resp_len,
+		   struct ceph_abort_ctx *abort_ctx);
 
 /* watch/notify */
 struct ceph_osd_linger_request *
@@ -603,9 +609,12 @@ ceph_osdc_watch(struct ceph_osd_client *osdc,
 		struct ceph_object_locator *oloc,
 		rados_watchcb2_t wcb,
 		rados_watcherrcb_t errcb,
-		void *data);
+		void *data,
+		struct ceph_abort_ctx *abort_ctx);
 int ceph_osdc_unwatch(struct ceph_osd_client *osdc,
 		      struct ceph_osd_linger_request *lreq);
+void ceph_osdc_cancel_watch(struct ceph_osd_client *osdc,
+			    struct ceph_osd_linger_request *lreq);
 
 int ceph_osdc_notify_ack(struct ceph_osd_client *osdc,
 			 struct ceph_object_id *oid,
@@ -613,7 +622,8 @@ int ceph_osdc_notify_ack(struct ceph_osd_client *osdc,
 			 u64 notify_id,
 			 u64 cookie,
 			 void *payload,
-			 u32 payload_len);
+			 u32 payload_len,
+			 struct ceph_abort_ctx *abort_ctx);
 int ceph_osdc_notify(struct ceph_osd_client *osdc,
 		     struct ceph_object_id *oid,
 		     struct ceph_object_locator *oloc,
@@ -621,12 +631,14 @@ int ceph_osdc_notify(struct ceph_osd_client *osdc,
 		     u32 payload_len,
 		     u32 timeout,
 		     struct page ***preply_pages,
-		     size_t *preply_len);
+		     size_t *preply_len,
+		     struct ceph_abort_ctx *abort_ctx);
 int ceph_osdc_list_watchers(struct ceph_osd_client *osdc,
 			    struct ceph_object_id *oid,
 			    struct ceph_object_locator *oloc,
 			    struct ceph_watch_item **watchers,
-			    u32 *num_watchers);
+			    u32 *num_watchers,
+			    struct ceph_abort_ctx *abort_ctx);
 
 /* Find offset into the buffer of the end of the extent map */
 static inline u64 ceph_sparse_ext_map_end(struct ceph_osd_req_op *op)

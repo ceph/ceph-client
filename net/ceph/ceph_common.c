@@ -859,13 +859,52 @@ int ceph_open_session(struct ceph_client *client)
 }
 EXPORT_SYMBOL(ceph_open_session);
 
-int ceph_wait_for_latest_osdmap(struct ceph_client *client,
-				unsigned long timeout)
+static void ceph_abort_ctx_release(struct kref *kref)
+{
+	struct ceph_abort_ctx *ctx =
+		container_of(kref, struct ceph_abort_ctx, kref);
+
+	kfree(ctx);
+}
+
+struct ceph_abort_ctx *ceph_abort_ctx_alloc(gfp_t gfp)
+{
+	struct ceph_abort_ctx *ctx;
+
+	ctx = kzalloc_obj(*ctx, gfp);
+	if (!ctx)
+		return NULL;
+
+	kref_init(&ctx->kref);
+	atomic_set(&ctx->active_notifies, 0);
+	return ctx;
+}
+EXPORT_SYMBOL(ceph_abort_ctx_alloc);
+
+struct ceph_abort_ctx *ceph_abort_ctx_get(struct ceph_abort_ctx *ctx)
+{
+	if (ctx)
+		kref_get(&ctx->kref);
+	return ctx;
+}
+EXPORT_SYMBOL(ceph_abort_ctx_get);
+
+void ceph_abort_ctx_put(struct ceph_abort_ctx *ctx)
+{
+	if (ctx)
+		kref_put(&ctx->kref, ceph_abort_ctx_release);
+}
+EXPORT_SYMBOL(ceph_abort_ctx_put);
+
+int ceph_wait_for_latest_osdmap_abortable(struct ceph_client *client,
+					  unsigned long timeout,
+					  struct ceph_abort_ctx *abort_ctx)
 {
 	u64 newest_epoch;
 	int ret;
 
-	ret = ceph_monc_get_version(&client->monc, "osdmap", &newest_epoch);
+	ret = ceph_monc_get_version_abortable(&client->monc, "osdmap",
+					      &newest_epoch, abort_ctx);
 	if (ret)
 		return ret;
 
@@ -873,7 +912,15 @@ int ceph_wait_for_latest_osdmap(struct ceph_client *client,
 		return 0;
 
 	ceph_osdc_maybe_request_map(&client->osdc);
-	return ceph_monc_wait_osdmap(&client->monc, newest_epoch, timeout);
+	return ceph_monc_wait_osdmap_abortable(&client->monc, newest_epoch,
+					       timeout, abort_ctx);
+}
+EXPORT_SYMBOL(ceph_wait_for_latest_osdmap_abortable);
+
+int ceph_wait_for_latest_osdmap(struct ceph_client *client,
+				unsigned long timeout)
+{
+	return ceph_wait_for_latest_osdmap_abortable(client, timeout, NULL);
 }
 EXPORT_SYMBOL(ceph_wait_for_latest_osdmap);
 

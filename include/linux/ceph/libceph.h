@@ -312,6 +312,9 @@ extern int __ceph_open_session(struct ceph_client *client);
 extern int ceph_open_session(struct ceph_client *client);
 int ceph_wait_for_latest_osdmap(struct ceph_client *client,
 				unsigned long timeout);
+int ceph_wait_for_latest_osdmap_abortable(struct ceph_client *client,
+					  unsigned long timeout,
+					  struct ceph_abort_ctx *abort_ctx);
 
 /* pagevec.c */
 extern void ceph_release_page_vector(struct page **pages, int num_pages);
