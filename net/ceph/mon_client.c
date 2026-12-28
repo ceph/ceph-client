@@ -501,22 +501,29 @@ EXPORT_SYMBOL(ceph_monc_renew_subs);
  * @epoch: epoch to wait for
  * @timeout: in jiffies, 0 means "wait forever"
  */
-int ceph_monc_wait_osdmap(struct ceph_mon_client *monc, u32 epoch,
-			  unsigned long timeout)
+int ceph_monc_wait_osdmap_abortable(struct ceph_mon_client *monc, u32 epoch,
+				    unsigned long timeout,
+				    struct ceph_abort_ctx *abort_ctx)
 {
 	unsigned long started = jiffies;
 	long ret;
 
 	mutex_lock(&monc->mutex);
 	while (monc->subs[CEPH_SUB_OSDMAP].have < epoch) {
+		if (abort_ctx && READ_ONCE(abort_ctx->abort_err)) {
+			ret = READ_ONCE(abort_ctx->abort_err);
+			mutex_unlock(&monc->mutex);
+			return ret;
+		}
 		mutex_unlock(&monc->mutex);
 
 		if (timeout && time_after_eq(jiffies, started + timeout))
 			return -ETIMEDOUT;
 
 		ret = wait_event_interruptible_timeout(monc->client->auth_wq,
-				     monc->subs[CEPH_SUB_OSDMAP].have >= epoch,
-				     ceph_timeout_jiffies(timeout));
+			monc->subs[CEPH_SUB_OSDMAP].have >= epoch ||
+			(abort_ctx && READ_ONCE(abort_ctx->abort_err)),
+			ceph_timeout_jiffies(timeout));
 		if (ret < 0)
 			return ret;
 
@@ -525,6 +532,13 @@ int ceph_monc_wait_osdmap(struct ceph_mon_client *monc, u32 epoch,
 
 	mutex_unlock(&monc->mutex);
 	return 0;
+}
+EXPORT_SYMBOL(ceph_monc_wait_osdmap_abortable);
+
+int ceph_monc_wait_osdmap(struct ceph_mon_client *monc, u32 epoch,
+			  unsigned long timeout)
+{
+	return ceph_monc_wait_osdmap_abortable(monc, epoch, timeout, NULL);
 }
 EXPORT_SYMBOL(ceph_monc_wait_osdmap);
 
@@ -602,6 +616,7 @@ static void release_generic_request(struct kref *kref)
 		ceph_msg_put(req->reply);
 	if (req->request)
 		ceph_msg_put(req->request);
+	ceph_abort_ctx_put(req->abort_ctx);
 
 	kfree(req);
 }
@@ -913,9 +928,11 @@ bad:
 
 static struct ceph_mon_generic_request *
 __ceph_monc_get_version(struct ceph_mon_client *monc, const char *what,
-			ceph_monc_callback_t cb, u64 private_data)
+			ceph_monc_callback_t cb, u64 private_data,
+			struct ceph_abort_ctx *abort_ctx)
 {
 	struct ceph_mon_generic_request *req;
+	int err = -ENOMEM;
 
 	req = alloc_generic_request(monc, GFP_NOIO);
 	if (!req)
@@ -936,6 +953,12 @@ __ceph_monc_get_version(struct ceph_mon_client *monc, const char *what,
 	req->private_data = private_data;
 
 	mutex_lock(&monc->mutex);
+	if (abort_ctx && READ_ONCE(abort_ctx->abort_err)) {
+		err = READ_ONCE(abort_ctx->abort_err);
+		mutex_unlock(&monc->mutex);
+		goto err_put_req;
+	}
+	req->abort_ctx = ceph_abort_ctx_get(abort_ctx);
 	register_generic_request(req);
 	{
 		void *p = req->request->front.iov_base;
@@ -952,7 +975,7 @@ __ceph_monc_get_version(struct ceph_mon_client *monc, const char *what,
 
 err_put_req:
 	put_generic_request(req);
-	return ERR_PTR(-ENOMEM);
+	return ERR_PTR(err);
 }
 
 /*
@@ -960,13 +983,14 @@ err_put_req:
  *
  * @what: one of "mdsmap", "osdmap" or "monmap"
  */
-int ceph_monc_get_version(struct ceph_mon_client *monc, const char *what,
-			  u64 *newest)
+int ceph_monc_get_version_abortable(struct ceph_mon_client *monc,
+				    const char *what, u64 *newest,
+				    struct ceph_abort_ctx *abort_ctx)
 {
 	struct ceph_mon_generic_request *req;
 	int ret;
 
-	req = __ceph_monc_get_version(monc, what, NULL, 0);
+	req = __ceph_monc_get_version(monc, what, NULL, 0, abort_ctx);
 	if (IS_ERR(req))
 		return PTR_ERR(req);
 
@@ -976,6 +1000,13 @@ int ceph_monc_get_version(struct ceph_mon_client *monc, const char *what,
 
 	put_generic_request(req);
 	return ret;
+}
+EXPORT_SYMBOL(ceph_monc_get_version_abortable);
+
+int ceph_monc_get_version(struct ceph_mon_client *monc, const char *what,
+			  u64 *newest)
+{
+	return ceph_monc_get_version_abortable(monc, what, newest, NULL);
 }
 EXPORT_SYMBOL(ceph_monc_get_version);
 
@@ -989,7 +1020,7 @@ int ceph_monc_get_version_async(struct ceph_mon_client *monc, const char *what,
 {
 	struct ceph_mon_generic_request *req;
 
-	req = __ceph_monc_get_version(monc, what, cb, private_data);
+	req = __ceph_monc_get_version(monc, what, cb, private_data, NULL);
 	if (IS_ERR(req))
 		return PTR_ERR(req);
 
@@ -1031,9 +1062,10 @@ bad:
 	ceph_msg_dump(msg);
 }
 
-static __printf(2, 0)
-int do_mon_command_vargs(struct ceph_mon_client *monc, const char *fmt,
-			 va_list ap)
+static __printf(3, 0)
+int do_mon_command_vargs(struct ceph_mon_client *monc,
+			 struct ceph_abort_ctx *abort_ctx,
+			 const char *fmt, va_list ap)
 {
 	struct ceph_monmap *monmap;
 	struct ceph_mon_generic_request *req;
@@ -1055,6 +1087,12 @@ int do_mon_command_vargs(struct ceph_mon_client *monc, const char *fmt,
 		goto out;
 
 	mutex_lock(&monc->mutex);
+	if (abort_ctx && READ_ONCE(abort_ctx->abort_err)) {
+		ret = READ_ONCE(abort_ctx->abort_err);
+		mutex_unlock(&monc->mutex);
+		goto out;
+	}
+	req->abort_ctx = ceph_abort_ctx_get(abort_ctx);
 	register_generic_request(req);
 	h = req->request->front.iov_base;
 	h->monhdr.have_version = 0;
@@ -1082,41 +1120,40 @@ out:
 	return ret;
 }
 
-static __printf(2, 3)
-int do_mon_command(struct ceph_mon_client *monc, const char *fmt, ...)
+static __printf(3, 4)
+int do_mon_command_abortable(struct ceph_mon_client *monc,
+			     struct ceph_abort_ctx *abort_ctx,
+			     const char *fmt, ...)
 {
 	va_list ap;
 	int ret;
 
 	va_start(ap, fmt);
-	ret = do_mon_command_vargs(monc, fmt, ap);
+	ret = do_mon_command_vargs(monc, abort_ctx, fmt, ap);
 	va_end(ap);
 	return ret;
 }
 
-int ceph_monc_blocklist_add(struct ceph_mon_client *monc,
-			    struct ceph_entity_addr *client_addr)
+int ceph_monc_blocklist_add_abortable(struct ceph_mon_client *monc,
+				      struct ceph_entity_addr *client_addr,
+				      struct ceph_abort_ctx *abort_ctx)
 {
 	int ret;
 
-	ret = do_mon_command(monc,
-			     "{ \"prefix\": \"osd blocklist\", \
-				\"blocklistop\": \"add\", \
-				\"addr\": \"%pISpc/%u\" }",
-			     &client_addr->in_addr,
-			     le32_to_cpu(client_addr->nonce));
+	ret = do_mon_command_abortable(monc, abort_ctx,
+				       "{ \"prefix\": \"osd blocklist\", \"blocklistop\": \"add\", \"addr\": \"%pISpc/%u\" }",
+				       &client_addr->in_addr,
+				       le32_to_cpu(client_addr->nonce));
 	if (ret == -EINVAL) {
 		/*
 		 * The monitor returns EINVAL on an unrecognized command.
 		 * Try the legacy command -- it is exactly the same except
 		 * for the name.
 		 */
-		ret = do_mon_command(monc,
-				     "{ \"prefix\": \"osd blacklist\", \
-					\"blacklistop\": \"add\", \
-					\"addr\": \"%pISpc/%u\" }",
-				     &client_addr->in_addr,
-				     le32_to_cpu(client_addr->nonce));
+		ret = do_mon_command_abortable(monc, abort_ctx,
+					       "{ \"prefix\": \"osd blacklist\", \"blacklistop\": \"add\", \"addr\": \"%pISpc/%u\" }",
+					       &client_addr->in_addr,
+					       le32_to_cpu(client_addr->nonce));
 	}
 	if (ret)
 		return ret;
@@ -1127,9 +1164,45 @@ int ceph_monc_blocklist_add(struct ceph_mon_client *monc,
 	 * new blocklist before processing any future requests from
 	 * this client.
 	 */
-	return ceph_wait_for_latest_osdmap(monc->client, 0);
+	return ceph_wait_for_latest_osdmap_abortable(monc->client, 0,
+						     abort_ctx);
+}
+EXPORT_SYMBOL(ceph_monc_blocklist_add_abortable);
+
+int ceph_monc_blocklist_add(struct ceph_mon_client *monc,
+			    struct ceph_entity_addr *client_addr)
+{
+	return ceph_monc_blocklist_add_abortable(monc, client_addr, NULL);
 }
 EXPORT_SYMBOL(ceph_monc_blocklist_add);
+
+void ceph_monc_abort_ctx(struct ceph_mon_client *monc,
+			 struct ceph_abort_ctx *ctx, int err)
+{
+	struct rb_node *p;
+
+	dout("%s monc %p ctx %p err %d\n", __func__, monc, ctx, err);
+	mutex_lock(&monc->mutex);
+	WRITE_ONCE(ctx->abort_err, err);
+	for (p = rb_first(&monc->generic_request_tree); p; ) {
+		struct ceph_mon_generic_request *req =
+			rb_entry(p, struct ceph_mon_generic_request, node);
+
+		p = rb_next(p); /* __finish_generic_request() erases p */
+		if (req->abort_ctx != ctx)
+			continue;
+
+		req->result = err;
+		__finish_generic_request(req);
+		WARN_ON(req->complete_cb);
+		complete_all(&req->completion);
+		put_generic_request(req);
+	}
+	mutex_unlock(&monc->mutex);
+
+	wake_up_all(&monc->client->auth_wq);
+}
+EXPORT_SYMBOL(ceph_monc_abort_ctx);
 
 /*
  * Resend pending generic requests.
@@ -1315,6 +1388,8 @@ EXPORT_SYMBOL(ceph_monc_init);
 
 void ceph_monc_stop(struct ceph_mon_client *monc)
 {
+	struct rb_node *n;
+
 	dout("stop\n");
 
 	mutex_lock(&monc->mutex);
@@ -1335,7 +1410,13 @@ void ceph_monc_stop(struct ceph_mon_client *monc)
 
 	ceph_auth_destroy(monc->auth);
 
-	WARN_ON(!RB_EMPTY_ROOT(&monc->generic_request_tree));
+	while ((n = rb_first(&monc->generic_request_tree))) {
+		struct ceph_mon_generic_request *req =
+			rb_entry(n, struct ceph_mon_generic_request, node);
+
+		WARN_ON(!req->complete_cb);
+		finish_generic_request(req);
+	}
 
 	ceph_msg_put(monc->m_auth);
 	ceph_msg_put(monc->m_auth_reply);

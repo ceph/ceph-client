@@ -28,21 +28,25 @@ int ceph_cls_lock(struct ceph_osd_client *osdc,
 		  struct ceph_object_id *oid,
 		  struct ceph_object_locator *oloc,
 		  char *lock_name, u8 type, char *cookie,
-		  char *tag, char *desc, u8 flags);
+		  char *tag, char *desc, u8 flags,
+		  struct ceph_abort_ctx *abort_ctx);
 int ceph_cls_unlock(struct ceph_osd_client *osdc,
 		    struct ceph_object_id *oid,
 		    struct ceph_object_locator *oloc,
-		    char *lock_name, char *cookie);
+		    char *lock_name, char *cookie,
+		    struct ceph_abort_ctx *abort_ctx);
 int ceph_cls_break_lock(struct ceph_osd_client *osdc,
 			struct ceph_object_id *oid,
 			struct ceph_object_locator *oloc,
 			char *lock_name, char *cookie,
-			struct ceph_entity_name *locker);
+			struct ceph_entity_name *locker,
+			struct ceph_abort_ctx *abort_ctx);
 int ceph_cls_set_cookie(struct ceph_osd_client *osdc,
 			struct ceph_object_id *oid,
 			struct ceph_object_locator *oloc,
 			char *lock_name, u8 type, char *old_cookie,
-			char *tag, char *new_cookie);
+			char *tag, char *new_cookie,
+			struct ceph_abort_ctx *abort_ctx);
 
 void ceph_free_lockers(struct ceph_locker *lockers, u32 num_lockers);
 
@@ -50,7 +54,8 @@ int ceph_cls_lock_info(struct ceph_osd_client *osdc,
 		       struct ceph_object_id *oid,
 		       struct ceph_object_locator *oloc,
 		       char *lock_name, u8 *type, char **tag,
-		       struct ceph_locker **lockers, u32 *num_lockers);
+		       struct ceph_locker **lockers, u32 *num_lockers,
+		       struct ceph_abort_ctx *abort_ctx);
 
 int ceph_cls_assert_locked(struct ceph_osd_request *req, int which,
 			   char *lock_name, u8 type, char *cookie, char *tag);
