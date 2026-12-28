@@ -4980,8 +4980,10 @@ int ceph_osdc_unwatch(struct ceph_osd_client *osdc,
 	int ret;
 
 	req = ceph_osdc_alloc_request(osdc, NULL, 1, false, GFP_NOIO);
-	if (!req)
-		return -ENOMEM;
+	if (!req) {
+		ret = -ENOMEM;
+		goto out_cancel;
+	}
 
 	ceph_oid_copy(&req->r_base_oid, &lreq->t.base_oid);
 	ceph_oloc_copy(&req->r_base_oloc, &lreq->t.base_oloc);
@@ -4991,16 +4993,21 @@ int ceph_osdc_unwatch(struct ceph_osd_client *osdc,
 			      lreq->linger_id, 0);
 
 	ret = ceph_osdc_alloc_messages(req, GFP_NOIO);
-	if (ret)
-		goto out_put_req;
+	if (ret) {
+		ceph_osdc_put_request(req);
+		goto out_cancel;
+	}
 
 	ceph_osdc_start_request(osdc, req);
 	linger_cancel(lreq);
 	linger_put(lreq);
 	ret = wait_request_timeout(req, opts->mount_timeout);
-
-out_put_req:
 	ceph_osdc_put_request(req);
+	return ret;
+
+out_cancel:
+	linger_cancel(lreq);
+	linger_put(lreq);
 	return ret;
 }
 EXPORT_SYMBOL(ceph_osdc_unwatch);
