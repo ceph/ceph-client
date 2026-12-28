@@ -5336,17 +5336,6 @@ out_put_req:
 }
 EXPORT_SYMBOL(ceph_osdc_list_watchers);
 
-/*
- * Call all pending notify callbacks - for use after a watch is
- * unregistered, to make sure no more callbacks for it will be invoked
- */
-void ceph_osdc_flush_notifies(struct ceph_osd_client *osdc)
-{
-	dout("%s osdc %p\n", __func__, osdc);
-	flush_workqueue(osdc->notify_wq);
-}
-EXPORT_SYMBOL(ceph_osdc_flush_notifies);
-
 struct abort_ctx_arg {
 	struct ceph_abort_ctx *ctx;
 	int err;
