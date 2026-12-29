@@ -1531,6 +1531,17 @@ static bool pool_full(struct ceph_osd_client *osdc, s64 pool_id)
 }
 
 /*
+ * Returns whether a request has to wait (or fail, with abort_on_full)
+ * while the cluster or its pool is full.
+ */
+static bool target_respects_full(const struct ceph_osd_request_target *t)
+{
+	return (t->flags & CEPH_OSD_FLAG_WRITE) &&
+	       !(t->flags & (CEPH_OSD_FLAG_FULL_TRY |
+			     CEPH_OSD_FLAG_FULL_FORCE));
+}
+
+/*
  * Returns whether a request should be blocked from being sent
  * based on the current osdmap and osd_client settings.
  */
@@ -1539,13 +1550,14 @@ static bool target_should_be_paused(struct ceph_osd_client *osdc,
 				    struct ceph_pg_pool_info *pi)
 {
 	bool pauserd = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSERD);
-	bool pausewr = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSEWR) ||
-		       ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
-		       __pool_full(pi);
+	bool pausewr = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSEWR);
+	bool full = ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
+		    __pool_full(pi);
 
 	WARN_ON(pi->id != t->target_oloc.pool);
 	return ((t->flags & CEPH_OSD_FLAG_READ) && pauserd) ||
 	       ((t->flags & CEPH_OSD_FLAG_WRITE) && pausewr) ||
+	       (target_respects_full(t) && full) ||
 	       (osdc->osdmap->epoch < osdc->epoch_barrier);
 }
 
@@ -2507,9 +2519,7 @@ again:
 		dout("req %p pauserd\n", req);
 		req->r_t.paused = true;
 		maybe_request_map(osdc);
-	} else if ((req->r_flags & CEPH_OSD_FLAG_WRITE) &&
-		   !(req->r_flags & (CEPH_OSD_FLAG_FULL_TRY |
-				     CEPH_OSD_FLAG_FULL_FORCE)) &&
+	} else if (target_respects_full(&req->r_t) &&
 		   (ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
 		    pool_full(osdc, req->r_t.base_oloc.pool))) {
 		dout("req %p full/pool_full\n", req);
@@ -2736,7 +2746,7 @@ static int abort_on_full_fn(struct ceph_osd_request *req, void *arg)
 	struct ceph_osd_client *osdc = req->r_osdc;
 	bool *victims = arg;
 
-	if ((req->r_flags & CEPH_OSD_FLAG_WRITE) &&
+	if (target_respects_full(&req->r_t) &&
 	    (ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
 	     pool_full(osdc, req->r_t.base_oloc.pool))) {
 		if (!*victims) {
@@ -3358,6 +3368,7 @@ static void send_linger_ping(struct ceph_osd_linger_request *lreq)
 	req->r_abort_ctx = ceph_abort_ctx_get(lreq->abort_ctx);
 
 	target_copy(&req->r_t, &lreq->t);
+	req->r_t.paused = false;	/* sent right away */
 	osd_req_op_watch_init(req, 0, CEPH_OSD_WATCH_OP_PING, lreq->linger_id,
 			      lreq->register_gen);
 	req->r_callback = linger_ping_cb;
@@ -4990,7 +5001,14 @@ ceph_osdc_watch(struct ceph_osd_client *osdc,
 
 	ceph_oid_copy(&lreq->t.base_oid, oid);
 	ceph_oloc_copy(&lreq->t.base_oloc, oloc);
-	lreq->t.flags = CEPH_OSD_FLAG_WRITE;
+	/*
+	 * This adds no data, so don't wait for a full pool: until the watch
+	 * is reconnected, OSDs fail its pings.  The other writes to a watched
+	 * object, see cls_lock_client.c, don't wait either.  If one did, it
+	 * would be sent behind a RECONNECT with an older tid, and OSDs expect
+	 * the writes of a client to an object in the order of their tids.
+	 */
+	lreq->t.flags = CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_TRY;
 	ktime_get_real_ts64(&lreq->mtime);
 
 	linger_submit(lreq);
@@ -5031,7 +5049,7 @@ int ceph_osdc_unwatch(struct ceph_osd_client *osdc,
 	req->r_abort_ctx = ceph_abort_ctx_get(lreq->abort_ctx);
 	ceph_oid_copy(&req->r_base_oid, &lreq->t.base_oid);
 	ceph_oloc_copy(&req->r_base_oloc, &lreq->t.base_oloc);
-	req->r_flags = CEPH_OSD_FLAG_WRITE;
+	req->r_flags = CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_TRY;
 	ktime_get_real_ts64(&req->r_mtime);
 	osd_req_op_watch_init(req, 0, CEPH_OSD_WATCH_OP_UNWATCH,
 			      lreq->linger_id, 0);
